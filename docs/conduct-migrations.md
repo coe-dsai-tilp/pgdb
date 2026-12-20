@@ -8,25 +8,30 @@ here.
 
 - [dbmate](https://github.com/amacneil/dbmate). One binary, plain SQL.
 - Migrations live in `src/migrations/`. The schema dump is `src/schema.sql`.
-- PostgreSQL 16 or later _(assumed)_, with pgvector 0.5 or later for the HNSW
-  index.
+- PostgreSQL 16 or later _(assumed)_, with pgvector 0.8 or later, for the HNSW
+  index and its iterative scan.
 - The role that runs the migrations must be allowed to create the `vector`
   extension.
 - The connection comes from `DATABASE_URL`. Never commit it.
+- These migrations build on Core, so Core's migrations from `commons` run
+  first, in the same database. Name both folders, Core first. dbmate keeps one
+  record of what has run for both.
 
 ```sh
-export DBMATE_MIGRATIONS_DIR=src/migrations
 export DBMATE_SCHEMA_FILE=src/schema.sql
+core=../commons/src/migrations
 
-dbmate new add_visibility_check   # new file
-dbmate up                         # apply pending, then dump the schema
-dbmate status
-dbmate rollback                   # development only
+dbmate -d src/migrations new add_search_thing   # new file
+dbmate -d $core -d src/migrations up            # apply pending, then dump
+dbmate -d $core -d src/migrations status
+dbmate -d $core -d src/migrations rollback      # development only
 ```
 
 ## Files
 
-- Name: `YYYYMMDDHHMMSS_short_name.sql`, as `dbmate new` makes it.
+- Name: `YYYYMMDDHHMMSS_short_name.sql`, as `dbmate new` makes it. The time
+  must come after Core's latest migration.
+- Tables and functions start with `search_`, so they never clash with Core.
 - One concern per file.
 - Every file has `-- migrate:up` and `-- migrate:down`.
 - A migration that has reached `develop` and run anywhere shared is never
@@ -66,12 +71,23 @@ Never rename or retype a column in place.
 
 ## Schema conventions
 
-- Table and column names are `snake_case`.
+The same as in `commons`.
+
+- Table and column names are `snake_case`. Tables are singular.
+- `id uuid PRIMARY KEY DEFAULT gen_random_uuid()`.
+- `created_at timestamptz NOT NULL DEFAULT now()`. Add `updated_at`, with Core's
+  `set_updated_at()` trigger, unless the rows never change.
+- Every table has `meta jsonb NOT NULL DEFAULT '{}'` with a GIN index, for minor
+  matters. No secrets in it.
 - Enums are `text` with a `CHECK` constraint, so adding a value is an ordinary
   migration.
-- Always `timestamptz`.
-- The initial schema differs from `commons` in some conventions. The list is in
-  [HANDOVER.md](../HANDOVER.md).
+- Always `timestamptz`. The database time zone is `Asia/Kolkata`, set by Core.
+- Index every foreign key that is searched or joined on.
+- Foreign keys do not cascade on delete, unless the data model says the child is
+  erased with the parent.
+- Rules the data model asks the database to enforce are constraints or triggers.
+  Triggers raise with SQLSTATE `23514` and a stable message.
+- Never add a column to a Core table or change one from here. Ask `commons`.
 
 ## Checking a change
 
@@ -79,9 +95,12 @@ Never rename or retype a column in place.
 src/migrations/tests/run.sh
 ```
 
-It starts a throwaway PostgreSQL, applies every migration, rolls all of them
-back, applies them again, and runs the constraint checks. It needs `initdb`,
-`pg_ctl`, `psql`, `pg_dump` and `dbmate` on `PATH`, and pgvector installed.
+It starts a throwaway PostgreSQL, applies Core from a clone of `commons` at a
+fixed commit, then applies every migration here, rolls them back, applies them
+again, and runs the checks. It needs `initdb`, `pg_ctl`, `psql`, `pg_dump`,
+`git` and `dbmate` on `PATH`, pgvector installed, and `commons` cloned next to
+this repository (or `COMMONS_DIR` set). `COMMONS_REF` picks another commit of
+Core.
 
 To refresh the schema dump in the same run:
 
