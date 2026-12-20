@@ -1,0 +1,19 @@
+# Conduct
+
+Rules that apply to this repository and to how we work on it. They follow the
+conduct documents in [commons](https://github.com/coe-dsai-tilp/commons).
+
+## Universal rules
+
+1. **Time zone is always IST.** All databases use `Asia/Kolkata` (+05:30), as
+   decided in `commons`. Use `timestamptz`. Never store naive local times. The
+   schema does not set the database time zone yet, see
+   [HANDOVER.md](../HANDOVER.md).
+
+## Working rules
+
+- Commits carry no trailers (no `Co-Authored-By` or similar).
+- Use git flow. Feature branches are `feature/<name>`, started from `develop`.
+- A feature reaches `develop` through a pull request, reviewed and merged by a
+  second maintainer. The initial schema was a one-time exception.
+- `master` changes only at a release _(assumed)_.
