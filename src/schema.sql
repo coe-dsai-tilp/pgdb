@@ -86,6 +86,8 @@ CREATE TABLE public.content_items (
     error text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    lock_reason text,
+    CONSTRAINT content_items_lock_reason_required CHECK (((status <> 'locked'::text) OR ((lock_reason IS NOT NULL) AND (length(TRIM(BOTH FROM lock_reason)) > 0)))),
     CONSTRAINT content_items_protection_tier_check CHECK ((protection_tier = ANY (ARRAY['A'::text, 'B'::text, 'C'::text]))),
     CONSTRAINT content_items_status_check CHECK ((status = ANY (ARRAY['uploaded'::text, 'processing'::text, 'ready'::text, 'published'::text, 'locked'::text, 'failed'::text, 'quarantined'::text, 'removed'::text])))
 );
@@ -324,4 +326,5 @@ ALTER TABLE ONLY public.vsus
 --
 
 INSERT INTO public.schema_migrations (version) VALUES
-    ('20261221000100');
+    ('20261221000100'),
+    ('20261221000200');
