@@ -1,7 +1,7 @@
 # Handover
 
 For the next person. Read [STATE_SUMMARY.md](STATE_SUMMARY.md) first, then
-`docs/conduct.md` and `docs/conduct-migrations.md`.
+`docs/data-model.md`, `docs/conduct.md` and `docs/conduct-migrations.md`.
 
 ## Rules (keep them)
 
@@ -27,6 +27,9 @@ The initial schema was brought in unchanged. It differs from the conventions in
   in the database keeps them in step.
 - There is no application role and there are no grants.
 
+It also differs from its own design on a few points. They are listed in
+`docs/data-model.md`, "Differences from the design".
+
 ## Open decisions
 
 1. Whether this schema shares a database with the Core schema in `commons`.
@@ -42,3 +45,11 @@ The initial schema was brought in unchanged. It differs from the conventions in
 1. `git status`, then `git pull` on `develop`.
 2. Run `src/migrations/tests/run.sh`.
 3. Settle decisions 1 and 2 before adding tables.
+
+## Background
+
+- The schema is by Rabeeh. The lock reason was added after it.
+- It came as separate up and down files, and was changed to the dbmate format
+  used in `commons`. The resulting schema was compared with the original and is
+  identical.
+- The design document it follows is not in this repository.

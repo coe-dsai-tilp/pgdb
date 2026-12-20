@@ -15,6 +15,7 @@ Core schema in `commons`, and how the two fit together is not decided.
 |------|-------|-------|
 | Migrations | `src/migrations/` | 2 files, `dbmate`. Dump in `src/schema.sql`. Checks pass |
 | Checks | `src/migrations/tests/` | Apply, roll back all, re-apply, constraint checks |
+| Data model | `docs/data-model.md` | Terms, diagram, tables, lifecycle, example queries |
 | Conduct | `docs/conduct*.md` | General, migrations |
 
 ## Tables
@@ -28,7 +29,8 @@ Core schema in `commons`, and how the two fit together is not decided.
 | `vsus` | Text chunks with their embedding and keyword column. This is what search reads |
 | `audit_events` | Who did what to which object, and why |
 
-Files stay in S3. The database holds only their keys.
+Files stay in S3. The database holds only their keys. Details are in
+[docs/data-model.md](docs/data-model.md).
 
 ## Checks, last run 2026-12-21
 
