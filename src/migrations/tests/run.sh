@@ -5,6 +5,9 @@
 #
 #   COMMONS_DIR   a clone of commons (default: ../commons, next to this repository)
 #   COMMONS_REF   the commit of Core to build on (default: the one below)
+#   EXTRA_MIGRATIONS  more migration folders to apply with Core, separated by
+#                 commas, for example ../api/db/migrations. Their versions must
+#                 come before the ones here.
 #   SCHEMA_FILE   where to write the schema dump (default: a temporary file)
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -26,21 +29,25 @@ createdb pgdb
 export DATABASE_URL="postgres://postgres@/pgdb?host=$tmp"
 export DBMATE_SCHEMA_FILE="${SCHEMA_FILE:-$tmp/schema.sql}"
 
-dbmate --no-dump-schema -d "$core" up >/dev/null
+base="-d $core"
+for d in $(echo "${EXTRA_MIGRATIONS:-}" | tr ',' ' '); do
+  base="$base -d $(cd "$d" && pwd)"
+done
+dbmate --no-dump-schema $base up >/dev/null
 total=$(find "$mig" -maxdepth 1 -name '*.sql' | wc -l)
-dbmate --no-dump-schema -d "$core" -d "$mig" up
+dbmate --no-dump-schema $base -d "$mig" up
 i=0
 while [ "$i" -lt "$total" ]; do
-  dbmate --no-dump-schema -d "$core" -d "$mig" rollback >/dev/null
+  dbmate --no-dump-schema $base -d "$mig" rollback >/dev/null
   i=$((i + 1))
 done
 left=$(psql -Atc "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'search\_%'")
 [ "$left" = 0 ] || { echo "rollback left $left tables" >&2; exit 1; }
-dbmate -d "$core" -d "$mig" up
+dbmate $base -d "$mig" up
 
 for f in "$here"/*.sql; do
   [ -e "$f" ] || continue
   psql -q -v ON_ERROR_STOP=1 -f "$f"
 done
 
-echo "OK: $total migrations on Core at $ref"
+echo "OK: $total migrations on Core at $ref${EXTRA_MIGRATIONS:+, with $EXTRA_MIGRATIONS}"
