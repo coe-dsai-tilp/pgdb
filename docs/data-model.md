@@ -1,275 +1,203 @@
 # Data model
 
-What the tables mean, how they fit together, and which rules the database keeps.
-The columns themselves are in `src/schema.sql`. Items marked _(assumed)_ need
+Search over the content of Runs. This repository adds a search layer to the Core
+schema of [commons](https://github.com/coe-dsai-tilp/commons), which owns users,
+courses, Runs, content, roles and the audit log. `commons` is the authority.
+Where the two disagree, follow `commons`. Items marked _(assumed)_ need
 confirmation.
+
+The columns themselves are in the migrations in `src/migrations/`.
 
 ## The idea
 
-A creator uploads a file: a PDF, a slide deck, a sheet, an image, a video or
-plain text. A pipeline writes a text description of each part of it, cuts that
-text into chunks, and turns each chunk into a vector. A search matches the
-chunks and opens the file at the right page, slide or timestamp.
+A Run's content is a bundle in S3, one revision after another (Core,
+`run.revisions`). For each revision, an indexing worker reads the items, has a
+model write a text description of each part of an item, cuts that text into
+chunks, and turns each chunk into a vector. A search matches the chunks and
+points to the item and the place in it: a page, a slide or a time in a video.
 
 ```
-file -> version -> searchable units -> chunks with vectors -> search result
+Run revision -> item -> searchable units -> chunks with vectors -> result
 ```
 
-PostgreSQL holds the metadata, the chunks, the vectors and the keyword index.
-The files and the full text of the searchable units stay in S3. The database
-holds only their keys.
+Search is a derived index. It never decides who sees what on its own. It
+follows Core: the Run's status, its access mode and audience, the item's flags
+and start, and the caller's permissions.
+
+The design comes from Rabeeh's search schema: searchable units, chunks, a
+vector and a keyword column per chunk, the HNSW and GIN indexes, model tracking
+and anchors. What it duplicated of Core (users, content items, versions,
+moderation and audit) is gone.
 
 ## Terms
 
 | Term | Meaning | Table |
 |------|---------|-------|
-| Content item | One uploaded file | `content_items` |
-| Version | One upload of that file. A re-upload makes the next version | `content_versions` |
-| Searchable unit (SU) | Text a model wrote from one part of a version, such as a page or a slide | `searchable_units` |
-| Anchor | The place in the original that an SU or chunk came from, as JSON | `anchor` columns |
-| Chunk | A piece of an SU, small enough to embed | `vsus` |
-| VSU | Vectorised searchable unit: a chunk, its vector, and what search needs to filter it | `vsus` |
-| Embedding | The vector of a chunk. Close vectors mean close meaning | `vsus.embedding` |
+| Index | The search data of one Run revision, made with one embedding model | `search_index` |
+| Item | One item of that revision, with its manifest flags | `search_item` |
+| Searchable unit (SU) | Text a model wrote from one part of an item | `search_unit` |
+| Anchor | The place in the item that a unit or chunk came from, as JSON | `anchor` columns |
+| Chunk | A piece of a unit, small enough to embed, with its vector. Also called a VSU | `search_chunk` |
+| Summary | One chunk that stands for a whole item, for broad queries | `search_chunk` |
 
 Examples of an anchor: `{"page_start": 12, "page_end": 13}`, `{"slide": 4}`,
 `{"sheet": "Grades", "range": "A1:F40"}`, `{"t_start": 870, "t_end": 960}`.
 
 ## Diagram
 
-Main columns only.
+Keys and links only. `run` is Core's.
 
 ```mermaid
 erDiagram
-    users ||--o{ content_items : owns
-    users ||--o{ vsus : "owner copy"
-    users ||--o{ audit_events : acts
-    content_items ||--o{ content_versions : has
-    content_versions ||--o{ searchable_units : has
-    content_versions ||--o{ vsus : has
-    searchable_units |o--o{ vsus : "cut into"
+    direction LR
+    run ||--o{ search_index : "indexed as"
+    run ||--o{ search_item : "has, per revision"
+    search_item ||--o{ search_unit : "is split into"
+    search_unit |o--o{ search_chunk : "is cut into"
+    search_index ||--o{ search_chunk : holds
 
-    users {
-        text sub PK
-        text display_name
-        timestamptz suspended_at
+    run {
+        uuid id PK
     }
-    content_items {
-        text content_id PK
-        text owner_id FK
-        text title
-        int current_version
-        text status
-        text visibility
-        text protection_tier
-        text lock_reason
+    search_index {
+        uuid id PK
+        uuid run_id FK
+        int rev_no
     }
-    content_versions {
-        text content_id PK, FK
-        int version PK
-        text s3_raw_key
-        text sha256
-        bigint size_bytes
+    search_item {
+        uuid id PK
+        uuid run_id FK
+        int rev_no
+        text item_id
     }
-    searchable_units {
-        text su_id PK
-        text content_id FK
-        int version FK
-        text modality
-        jsonb anchor
-        text s3_key
-        jsonb generated_by
+    search_unit {
+        uuid id PK
+        uuid search_item_id FK
     }
-    vsus {
-        text chunk_id PK
-        text su_id FK
-        text content_id FK
-        int version FK
-        text chunk_kind
-        text chunk_text
-        tsvector tsv
-        vector embedding
-        text status
-        text visibility
-        text owner_id FK
-    }
-    audit_events {
-        bigint event_id PK
-        text actor_sub FK
-        text action
-        text target_type
-        text target_id
-        text reason
+    search_chunk {
+        uuid id PK
+        uuid search_index_id FK
+        uuid search_item_id FK
+        uuid search_unit_id FK
     }
 ```
 
-Deleting a content item deletes its versions, SUs and chunks. Deleting a user is
-refused while they own content or appear in the audit log.
+A chunk also points to its item directly, so that a summary, which has no unit,
+still has one. The keys include the Run and revision, so an index, an item and
+a unit of different revisions can never be mixed in one chunk.
 
 ## Tables
 
-### users
+All tables follow the conventions of `commons`: `uuid` ids, singular names,
+`meta` with a GIN index, `created_at`, and `updated_at` with its trigger unless
+the rows never change.
 
-- `sub` is the subject the sign-in service issues for the person.
-- `suspended_at` is set while a creator is suspended.
-- Roles (User, Creator, Moderator) are not stored here. The design takes them
-  from the sign-in token.
+### search_index
 
-### content_items
+- One row per Run revision and embedding model. Two models can index the same
+  revision side by side, which is how a model is swapped: index with the new
+  one, compare, then delete the old index.
+- `status` is `queued`, `processing`, `succeeded` or `failed`, like a Core Job.
+  Only `succeeded` indexes are searched. `finished_at` is set exactly when the
+  status is final, and `problem` says why it failed.
+- `rev_no` must be a revision of the Run. A trigger checks it, since a foreign
+  key into `run.revisions` is not possible.
 
-- `status` is the one true status of the item. See Lifecycle.
-- `current_version` is the version that is live.
-- `visibility` says who may see a published item. The values are not decided.
-- `protection_tier`: `A` is access control, `B` adds encrypted streaming and
-  view-only documents, `C` adds full DRM for video. `B` is the default.
-- `processing_stage` and `error` tell the creator how the pipeline is doing.
-- `lock_reason` is what the creator reads while the item is locked.
+### search_item
 
-### content_versions
+- One row per item of a revision. `item_id` is Core's stable id (`ccc-rrr-ii`),
+  and a trigger checks that it is in the revision's `item_ids`.
+- `teaser`, `preview` and `hidden` are the item's flags in the manifest.
+  `starts_at` comes from the revision's schedule. Null means the item starts
+  with the Run. A revision never changes, so these are copied once.
+- `kind` is the item's kind in the manifest, for example `video`.
 
-- One row per upload, with the S3 key, the checksum and the size.
+### search_unit
 
-### searchable_units
+- The text is a Markdown file at `s3_key`, in the uploads or content bucket
+  _(assumed)_.
+- `modality` is the kind of source: `text`, `pdf`, `slides`, `sheet`, `image`
+  or `video` _(list assumed)_.
+- `generated_by` records the model and the prompt version, so that old units
+  can be found and written again.
 
-- The text is a Markdown file at `s3_key`.
-- `modality` is the kind of source, such as `text` or `video`.
-- `generated_by` records the model and the prompt version, so that old SUs can
-  be found and written again.
+### search_chunk
 
-### vsus
-
-- `chunk_id` is `{su_id}:{n}`. The same input gives the same id, so a retry
-  overwrites and does not duplicate.
-- `chunk_kind` is `chunk`, or `summary` for one vector that stands for a whole
-  item. A summary has no `su_id`.
-- `tsv` is filled by the database from `chunk_text`, always as English.
-- `status`, `visibility` and `owner_id` are copies from the item, so that search
-  can filter without a join.
-- `embedding_model_id` and `embedding_model_version` say which model made the
-  vector. Vectors from different models cannot be compared.
+- `chunk_kind` is `chunk`, with a unit, or `summary`, without one.
+- `context` is the text put before the chunk when it was embedded, for example
+  the course and lecture. Kept so that embedding again gives the same vector.
+- `ts_config` is the text search configuration of the Run's language
+  (`run.meta.language` in Core). `tsv` is filled by the database from it.
+- `embedding` has 1024 dimensions, the size of the embedding model. A model
+  with another size needs a migration.
+- A chunk is never changed. Indexing again writes a new index with new chunks.
 
 | Index | Used for |
 |-------|----------|
-| `vsus_embedding_hnsw` | Vector search, by cosine distance |
-| `vsus_tsv_gin` | Keyword search |
-| `vsus_filter` | The status and visibility filter |
-| `vsus_content` | Updating all chunks of an item |
+| `search_chunk_embedding_idx` | Vector search, by cosine distance (HNSW) |
+| `search_chunk_tsv_idx` | Keyword search (GIN) |
+| `search_chunk_item_idx` | The access filter, by item |
 
-### audit_events
+### Deletes
 
-- One row per action: who, what, on which object, why, and the state before and
-  after. `target_id` has no foreign key, because the target may be of any type
-  and may be gone.
+The search tables are derived data, so the data model says they are erased with
+their parent: deleting an index deletes its chunks, and deleting an item
+deletes its units and chunks. Nothing here deletes Core rows, and a Core Run
+cannot be deleted while search data points to it.
 
-## Lifecycle
+## Who finds what
 
-```mermaid
-stateDiagram-v2
-    [*] --> uploaded
-    uploaded --> processing
-    processing --> ready
-    processing --> failed
-    failed --> processing
-    ready --> published
-    published --> ready
-    ready --> locked
-    published --> locked
-    locked --> published
-    ready --> quarantined
-    published --> quarantined
-    locked --> quarantined
-    quarantined --> ready
-    ready --> removed
-    published --> removed
-    quarantined --> removed
-    removed --> [*]
-```
+Search returns an item only to someone who may read it, by the decision table
+in `commons` `docs/api.md`, flow 3. The functions are in
+`src/migrations/20261221015200_search_access.sql`.
 
-| Status | Meaning |
-|--------|---------|
-| `uploaded` | The file is in, the pipeline has not started |
-| `processing` | The pipeline is running |
-| `failed` | A step failed after its retries |
-| `ready` | Processed, not public |
-| `published` | Users can find and open it |
-| `locked` | A moderator stopped it. The owner sees it read-only, with the reason |
-| `quarantined` | A moderator hid it from everyone, the owner too |
-| `removed` | Hidden at once, rows and files are deleted later |
+- Only the current revision of a Run is searched.
+- A `draft`, `submitted` or `suspended` Run is found only by holders of
+  `run.write`, `run.approve` or `run.takedown` on it. Suspending a Run hides
+  it from search at once, because search reads the Run's status itself.
+- Holders of `run.write` or `run.approve` find every item, hidden or not
+  started too, so authors can check their work.
+- Otherwise a `hidden` item is never found, and a `teaser` item is found by
+  anyone.
+- A learner (`content.read_enrolled`) finds items that have started.
+- An `open` Run with audience `all` is found by anyone, and so are the
+  `preview` items of a `preview` Run with audience `all`.
+- With audience `run_auditor`, the User needs `content.read` (open) or
+  `preview.read` (preview items), and the item must have started.
+- Anonymous and suspended Users hold no permissions.
 
-Chunks have one more status, `retired`: the chunk belongs to an old version.
+Permissions are checked on the Run, its Course, its Org and the platform, as in
+Core. The check is `search_has_permission()`, a stand-in for Core's
+`access_check()`, which `commons` has not built yet.
 
-## What the database enforces
+## Searching
 
-- Statuses, protection tiers and chunk kinds come from their lists.
-- A locked item has a reason that is not blank.
-- An item, a chunk and an audit event name a user that exists.
-- A version, an SU and a chunk belong to an item and version that exist.
-
-## What the application must do
-
-The database accepts a write that breaks these rules.
-
-- Follow the arrows in Lifecycle. Any listed status can be set from any other.
-- Keep `status`, `visibility` and `owner_id` of the chunks in step with the item,
-  in the same transaction.
-- Set `updated_at` on every change to an item.
-- Point `current_version` at a version that exists.
-- Give a chunk the same item and version as its SU.
-- Never change or delete a row in `audit_events`.
-- Check who the caller is. There is no row-level security here.
-
-## Common operations
-
-Lock an item. The three writes go in one transaction, so that the next search no
-longer finds it.
+Two functions, both with the access filter built in. Neither returns the full
+text: a snippet is at most 200 characters.
 
 ```sql
-BEGIN;
-UPDATE content_items
-   SET status = 'locked', lock_reason = 'Copyright claim', updated_at = now()
- WHERE content_id = 'c_42';
-UPDATE vsus SET status = 'locked'
- WHERE content_id = 'c_42' AND status <> 'retired';
-INSERT INTO audit_events (actor_sub, action, target_type, target_id, reason)
-VALUES ('mod_1', 'item.lock', 'content_item', 'c_42', 'Copyright claim');
-COMMIT;
+-- By meaning. $2 is the query's vector, made by the model named.
+SELECT * FROM search_by_vector($1::uuid, $2::vector, 'model-id', 'model-version', 20);
+
+-- By keyword, for exact terms such as names, codes and formulas.
+SELECT * FROM search_by_keyword($1::uuid, 'learning rate', 'model-id', 'model-version', 20);
 ```
 
-Search by meaning. `$1` is the vector of the query, made by the same model as the
-stored vectors. `$2` is the list of visibilities the caller may see.
+`$1` is the caller's `app_user.id`, or null when signed out. Each returns the
+chunk, the Run, the item id, the anchor and a snippet, best first. The
+application merges the two lists, for example by reciprocal rank fusion, and
+groups the results by item. `search_by_vector` uses the iterative HNSW scan of
+pgvector 0.8, so the filter does not leave it short of results.
 
-```sql
-SELECT content_id, anchor, left(chunk_text, 200) AS snippet
-  FROM vsus
- WHERE status = 'published' AND visibility = ANY ($2)
- ORDER BY embedding <=> $1
- LIMIT 10;
-```
+## Indexing
 
-Search by keyword, for exact terms such as names and formulas. The design merges
-the two result lists in the application.
+Done by a worker, outside this repository:
 
-```sql
-SELECT content_id, anchor, left(chunk_text, 200) AS snippet
-  FROM vsus, websearch_to_tsquery('english', $1) AS q
- WHERE status = 'published' AND visibility = ANY ($2) AND tsv @@ q
- ORDER BY ts_rank(tsv, q) DESC
- LIMIT 10;
-```
+1. Insert a `search_index` row, `queued`, for the Run revision and the model.
+2. Insert `search_item` rows from the revision's manifest.
+3. Write each unit to S3 and insert `search_unit` rows.
+4. Insert the chunks with their vectors.
+5. Set the index to `succeeded`, with `finished_at`. Search sees it from then.
 
-The status and visibility filter is never optional. Without it a search shows
-locked and unpublished content.
-
-## Differences from the design
-
-The schema follows a design document that is not in this repository. It differs
-on these points.
-
-| Design | Schema |
-|--------|--------|
-| `users.role_cache` | Missing. Roles come from the sign-in token |
-| `vsus.vsu_id`, a `uuid` primary key | Missing. `chunk_id` is the primary key |
-| `vsus.created_at` | Missing |
-| Six statuses on `vsus` | Nine. It also takes `uploaded`, `processing` and `failed` |
-| Keyword search in the language of the content | Always English |
-| The context put before a chunk is stored | No column for it |
-| Tier `A` always applies, creators choose `B` or `C` | `A` can be chosen |
+Old revisions stay searchable by nobody, because only the current revision is
+searched. Deleting their index rows removes their chunks.

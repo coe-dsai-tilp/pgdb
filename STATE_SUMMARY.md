@@ -5,38 +5,42 @@ As of 2026-12-21. Written so a new reader can pick up cold. Read
 
 ## Project
 
-The PostgreSQL schema for uploaded content and its search: items, versions,
-searchable units, the vector index and audit events. It is separate from the
-Core schema in `commons`, and how the two fit together is not decided.
+Search over the content of Runs, as a layer on the Core schema of `commons`.
+Core owns users, courses, Runs, content, roles and audit. This repository adds
+the search tables and the functions that search with Core's access rules.
 
 ## What exists
 
 | Area | Where | State |
 |------|-------|-------|
-| Migrations | `src/migrations/` | 2 files, `dbmate`. Dump in `src/schema.sql`. Checks pass |
-| Checks | `src/migrations/tests/` | Apply, roll back all, re-apply, constraint checks |
-| Data model | `docs/data-model.md` | Terms, diagram, tables, lifecycle, example queries |
+| Migrations | `src/migrations/` | 3 files, `dbmate`, applied after Core. Dump in `src/schema.sql`. Checks pass |
+| Checks | `src/migrations/tests/` | Core, then apply, roll back, re-apply, and the search checks |
+| Data model | `docs/data-model.md` | Terms, diagram, tables, who finds what, searching, indexing |
 | Conduct | `docs/conduct*.md` | General, migrations |
 
 ## Tables
 
 | Table | Holds |
 |-------|-------|
-| `users` | The people who own content or act on it, by sign-in subject |
-| `content_items` | One row per upload: title, status, visibility, protection tier, lock reason |
-| `content_versions` | Each uploaded version, with its S3 key and checksum |
-| `searchable_units` | Parts of a version, such as a page, with the place they came from |
-| `vsus` | Text chunks with their embedding and keyword column. This is what search reads |
-| `audit_events` | Who did what to which object, and why |
-
-Files stay in S3. The database holds only their keys. Details are in
-[docs/data-model.md](docs/data-model.md).
+| `search_index` | One row per Run revision and embedding model, with its status |
+| `search_item` | The items of that revision, with their manifest flags and start |
+| `search_unit` | The text a model wrote from each part of an item, kept in S3 |
+| `search_chunk` | Chunks with their vector and keyword column. This is what search reads |
 
 ## Checks, last run 2026-12-21
 
-- Migrations: apply, roll back all, re-apply, constraint checks.
-  `OK: 2 migrations`, on PostgreSQL 18.0 with pgvector.
-- Not tested: load, search quality, and running next to the Core schema.
+- On PostgreSQL 18.0 with pgvector 0.8, on Core at `commons` `8ee6ee8`:
+  Core applied, then the 3 migrations applied, rolled back and re-applied.
+  `OK: 3 migrations on Core at 8ee6ee8`.
+- Who finds what: anonymous, on-boarded, learner, author and suspended Users,
+  against open, preview, closed, draft and suspended Runs, hidden, teaser,
+  preview and not yet started items, and an old revision. Vector and keyword
+  search, the model filter, the snippet cap, unfinished indexes and the
+  constraints.
+- Breaking the hidden-item rule or the suspended-User rule makes the checks
+  fail, so they test what they claim.
+- Not tested: speed on real data, search quality, and the indexing worker,
+  which does not exist yet.
 
 ## Open
 
