@@ -32,6 +32,17 @@ dbmate rollback                   # development only
 - A migration that has reached `develop` and run anywhere shared is never
   edited. Write a new one.
 - Commit `src/schema.sql` with the migration, so review sees the result.
+- Update [data-model.md](data-model.md) in the same change.
+
+## Up and down in one file
+
+dbmate runs only the part it needs: `dbmate up` runs `-- migrate:up`, and
+`dbmate rollback` runs `-- migrate:down`. Some other tools use two files,
+`name.up.sql` and `name.down.sql`. We do not.
+
+**Never run a migration file with `psql -f` or paste a whole one into a database
+tool.** To them the two markers are only comments. They run both parts, which
+makes the tables and then drops them, with any data in them.
 
 ## Locks and transactions
 
