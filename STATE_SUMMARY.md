@@ -39,6 +39,16 @@ the search tables and the functions that search with Core's access rules.
   constraints.
 - Breaking the hidden-item rule or the suspended-User rule makes the checks
   fail, so they test what they claim.
+- With the API (`coe-dsai-tilp/api` at `81bf883`), on 2026-12-21:
+  - The API's own tool (`cmd/migrate`) applied Core, the API's migration and
+    these 3 together, rolled these back and applied them again.
+  - The API builds, and all its tests pass, the 4 database tests included,
+    with and without these migrations.
+  - On the API's demo data, searches made from Go with `pgx`, as the API
+    would, returned for each User exactly the items Core's rules allow.
+  - For every demo User and Run, the running API and search agree on whether
+    the Run can be seen (44 of 44).
+  - The checks here pass with `EXTRA_MIGRATIONS=../api/db/migrations`.
 - Not tested: speed on real data, search quality, and the indexing worker,
   which does not exist yet.
 

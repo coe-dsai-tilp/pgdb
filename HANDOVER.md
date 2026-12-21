@@ -10,6 +10,8 @@ For the next person. Read [STATE_SUMMARY.md](STATE_SUMMARY.md) first, then
 - Use git flow. Work on `feature/<name>`, and open a pull request into
   `develop`.
 - `commons` is the authority. Do not copy a Core table here. Point to it.
+- Keep working with the API (`coe-dsai-tilp/api`). Run the checks with its
+  migrations too (`EXTRA_MIGRATIONS`, see `docs/conduct-migrations.md`).
 - Never change a Core table from here. A change Core needs is asked of
   `commons`, and listed below until it is made.
 - Never edit a migration that has run anywhere shared. Add a new one.
@@ -17,6 +19,9 @@ For the next person. Read [STATE_SUMMARY.md](STATE_SUMMARY.md) first, then
   as `_(assumed)_`. Do not claim a decision that was not made.
 
 ## Needed from commons
+
+Content search is part of the platform, but the `commons` documents do not
+describe it yet. They design catalogue search only (`POST /courses/search`).
 
 Each of these is a change to Core, so it belongs in `commons`, not here.
 
@@ -40,12 +45,10 @@ Each of these is a change to Core, so it belongs in `commons`, not here.
 
 ## Open decisions
 
-1. Whether search is in the platform. `commons` designs catalogue search only
-   (`POST /courses/search`), and does not mention content search.
-2. Whether search shares the Core database, as built here, or gets its own, as
+1. Whether search shares the Core database, as built here, or gets its own, as
    the forum does. Its own would need Core's ids and permissions passed in.
-3. The embedding model. The vector column is fixed at 1024 dimensions.
-4. Whether old revisions should stay searchable for their learners.
+2. The embedding model. The vector column is fixed at 1024 dimensions.
+3. Whether old revisions should stay searchable for their learners.
 
 ## First steps
 

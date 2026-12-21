@@ -102,6 +102,12 @@ again, and runs the checks. It needs `initdb`, `pg_ctl`, `psql`, `pg_dump`,
 this repository (or `COMMONS_DIR` set). `COMMONS_REF` picks another commit of
 Core.
 
+To check that search still works with the API, apply its migrations too:
+
+```sh
+EXTRA_MIGRATIONS=../api/db/migrations src/migrations/tests/run.sh
+```
+
 To refresh the schema dump in the same run:
 
 ```sh

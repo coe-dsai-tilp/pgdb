@@ -24,6 +24,15 @@ CREATE FUNCTION pg_temp.found_kw(p_user uuid, q text) RETURNS text LANGUAGE sql 
     FROM search_by_keyword(p_user, q, 'm', '1', 100)
 $$;
 
+-- The API makes app_user.display_name required ahead of Core. Give it a
+-- default inside this transaction, so the checks run with or without it.
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+              WHERE table_name = 'app_user' AND column_name = 'display_name') THEN
+    ALTER TABLE app_user ALTER COLUMN display_name SET DEFAULT 'Test user';
+  END IF;
+END $$;
+
 -- Users: an on-boarded User (run_auditor), a learner of Run A, an author of
 -- Run A, a suspended learner of Run A.
 INSERT INTO app_user (id, oidc_subject, email, onboarding_ends_at, status) VALUES
