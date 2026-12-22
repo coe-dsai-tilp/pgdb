@@ -72,7 +72,7 @@ Each of these belongs in `commons`, not here.
 
 ## Background
 
-- The search design is Rabeeh's: units, chunks, vectors, keyword search, the
+- The old search design is kept: units, chunks, vectors, keyword search, the
   indexes, model tracking and anchors.
 - The first version, of 2026-12-21, kept its own users, content items,
   versions, moderation and audit. Those duplicated Core and disagreed with it,

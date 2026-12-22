@@ -23,10 +23,10 @@ Search is a derived index. It never decides who sees what on its own. It
 follows Core: the Run's status, its access mode and audience, the item's flags
 and start, and the caller's permissions.
 
-The design comes from Rabeeh's search schema: searchable units, chunks, a
-vector and a keyword column per chunk, the HNSW and GIN indexes, model tracking
-and anchors. What it duplicated of Core (users, content items, versions,
-moderation and audit) is gone.
+The old design is kept: searchable units, chunks, a vector and a keyword column
+per chunk, the HNSW and GIN indexes, model tracking and anchors. What it
+duplicated of Core (users, content items, versions, moderation and audit) is
+gone.
 
 ## What comes from Core
 
