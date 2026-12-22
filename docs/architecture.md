@@ -7,19 +7,19 @@ Items marked _(assumed)_ need confirmation.
 
 ```mermaid
 flowchart LR
-    subgraph core [Core, in commons]
+    subgraph core ["Core, in commons"]
         capi[Core API]
         cdb[(Core database)]
         capi --> cdb
     end
-    subgraph search [Search, in this repository]
+    subgraph search ["Search, in this repository"]
         sapi[Search service]
         swork[Indexing worker]
         sdb[(Search database)]
         sapi --> sdb
         swork --> sdb
     end
-    subgraph forum [Forum, a draft in commons]
+    subgraph forum ["Forum, a draft in commons"]
         fapi[Forum service]
         fdb[(Forum database)]
         fapi --> fdb

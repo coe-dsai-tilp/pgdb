@@ -49,9 +49,9 @@ Run on 2026-12-23:
   logins of Core and the forum could read no search table, and the search login
   could not read the Core and forum tables tried.
 - The move into folders did not change the schema.
-- By hand, on 18.0: a second version of the decision table, written from `commons`
-  alone, against keyword search. For 6,000 random callers and 7,989 made-up Runs,
-  no difference.
+- By hand, on 18.0: a second version of the decision table, written separately from
+  `commons`, against keyword search. For 6,000 random callers and 7,989 made-up
+  Runs, no difference. It shares the assumption that a Run with no start is open.
 - Faults put in on purpose: 14 that the checks used to miss, on rights, start times
   and Run statuses, are now caught.
 
