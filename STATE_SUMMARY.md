@@ -49,6 +49,11 @@ Run on 2026-12-23:
   logins of Core and the forum could read no search table, and the search login
   could not read the Core and forum tables tried.
 - The move into folders did not change the schema.
+- By hand, on 18.0: a second version of the decision table, written from `commons`
+  alone, against keyword search. For 6,000 random callers and 7,989 made-up Runs,
+  no difference.
+- Faults put in on purpose: 14 that the checks used to miss, on rights, start times
+  and Run statuses, are now caught.
 
 What the checks cover:
 
@@ -59,6 +64,7 @@ What the checks cover:
   not know hides the Run. Permissions that cannot be read stop the search.
 - `search_app` can read no table. The worker cannot edit an item or a chunk. A
   login of another service can read no search table and call no search function.
+- The complete list of rights on the search tables and functions.
 
 Run on 2026-12-22, on PostgreSQL 18.0, and not repeated since:
 
@@ -77,13 +83,13 @@ Run on 2026-12-22, on PostgreSQL 18.0, and not repeated since:
 The migrations run as a database owner that is not a superuser, once a superuser
 has created the `vector` extension.
 
-Not tested: search on a machine of its own or on RDS, speed and
-search quality on real data, and anything with a running Core. The search service
-and the indexing worker do not exist yet.
+Not tested: search on a machine of its own or on RDS, speed and search
+quality on real data, and anything with a running Core. The search service and the
+indexing worker do not exist yet.
 
 ## Audit
 
-Findings of the migrations audit in `commons` that this change answers: M1
+Findings of the migrations audit in `commons` that pull request 3 answers: M1
 (own database), M2 (no direct access to the text), M3 (no copy of Core's
 permission check), M8, M9, M10, M13 and M18. M4 in part: no Core table is read,
 but the Run statuses and access values are still named here. M5 and M6 stay: the

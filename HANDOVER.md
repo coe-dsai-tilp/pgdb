@@ -33,11 +33,11 @@ _(assumed)_.
 
 Each of these belongs in `commons`, not here.
 
-- Confirmation of the copy of Run settings in `search_run`. `docs/api-internal.md`
-  forbids a permission snapshot, and says nothing is cached beyond one request.
-  The copy holds no permissions, and the forum draft also keeps names and ids
-  from Core. But these settings help decide who finds what, and no line there
-  covers that.
+- The instructor's confirmation of the copy of Run settings in `search_run`. Issue
+  2 stays open until then. `docs/api-internal.md` forbids a permission snapshot,
+  and says nothing is cached beyond one request. The copy holds no permissions,
+  and the forum draft also keeps names and ids from Core. But these settings help
+  decide who finds what, so the copy needs to be allowed there.
 - A Core call that gives the status, access, start, current revision, Course and
   Org of several Runs at once. `GET /internal/runs/{run}/scope` gives only ids
   and names.
@@ -52,8 +52,10 @@ Each of these belongs in `commons`, not here.
 
 - Its migration tool looks for the migrations of this repository in
   `database/pgdb/src/migrations`, to apply them to Core's database. Since the move
-  into folders it finds none there, and skips them. The step should still be
-  removed.
+  into folders it finds none there on `develop`, and skips them. `master` has the
+  files of v0.1.0 there until the next release. Do not point the tool at
+  `src/search/migrations`: those are for the search database only, and fail in
+  Core's, which already has `set_updated_at()`. The step should be removed.
 
 ## Pending in src/search/
 

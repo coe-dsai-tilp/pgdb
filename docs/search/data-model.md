@@ -39,7 +39,8 @@ Search reads no table of Core and has no foreign key to one.
 | Each Run's status, access and current revision | The worker asks Core regularly, and stores the answer with `search_run_put()` | In `search_run` |
 | The items of a revision | The worker reads the revision's manifest | In `search_item` |
 
-The worker asks Core. Core never calls search, so it never waits for it. The copy
+The worker asks Core, so Core never waits for search. Whether Core also tells
+search about changes is open. The copy
 in `search_run` and the Core call that fills it are not in `commons` yet, see
 [HANDOVER.md](../../HANDOVER.md).
 
