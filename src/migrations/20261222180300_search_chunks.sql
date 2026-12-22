@@ -49,7 +49,7 @@ CREATE TABLE search_chunk (
   -- lecture. Kept so that embedding again gives the same vector.
   context         text NOT NULL DEFAULT '',
   chunk_text      text NOT NULL,
-  -- The text search configuration of the Run's language.
+  -- The same as the index has. Kept here because tsv is made from it.
   ts_config       regconfig NOT NULL DEFAULT 'english',
   tsv             tsvector GENERATED ALWAYS AS (to_tsvector(ts_config, chunk_text)) STORED,
   -- The size of the embedding model. Another size needs a migration.
@@ -57,8 +57,8 @@ CREATE TABLE search_chunk (
   meta            jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(meta) = 'object'),
   created_at      timestamptz NOT NULL DEFAULT now(),
   -- Derived data, erased with its index, item or unit.
-  FOREIGN KEY (search_index_id, run_id, rev_no)
-    REFERENCES search_index (id, run_id, rev_no) ON DELETE CASCADE,
+  FOREIGN KEY (search_index_id, run_id, rev_no, ts_config)
+    REFERENCES search_index (id, run_id, rev_no, ts_config) ON DELETE CASCADE,
   FOREIGN KEY (search_item_id, run_id, rev_no)
     REFERENCES search_item (id, run_id, rev_no) ON DELETE CASCADE,
   FOREIGN KEY (search_unit_id, search_item_id)
@@ -77,11 +77,13 @@ CREATE INDEX search_chunk_meta_idx ON search_chunk USING gin (meta);
 
 CREATE TRIGGER search_chunk_no_update BEFORE UPDATE ON search_chunk
   FOR EACH ROW EXECUTE FUNCTION forbid_change();
-REVOKE UPDATE ON search_chunk FROM commons_app;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON search_unit TO search_worker;
+GRANT SELECT, INSERT, DELETE ON search_chunk TO search_worker;
 
 -- migrate:down
 SET LOCAL lock_timeout = '5s';
 
 DROP TABLE search_chunk;
 DROP TABLE search_unit;
-DROP EXTENSION vector;
+-- The vector extension stays. An administrator may have created it.
