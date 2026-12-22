@@ -7,8 +7,7 @@ conduct documents in [commons](https://github.com/coe-dsai-tilp/commons).
 
 1. **Time zone is always IST.** All databases use `Asia/Kolkata` (+05:30), as
    decided in `commons`. Use `timestamptz`. Never store naive local times. The
-   schema does not set the database time zone yet, see
-   [HANDOVER.md](../HANDOVER.md).
+   first migration sets the time zone of the database.
 
 ## Working rules
 
