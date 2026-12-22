@@ -1,5 +1,5 @@
 -- Search service: time zone, roles and shared trigger functions. Search has its
--- own database and shares no table with Core. See docs/data-model.md.
+-- own database and shares no table with Core. See docs/search/data-model.md.
 
 -- migrate:up
 SET LOCAL lock_timeout = '5s';

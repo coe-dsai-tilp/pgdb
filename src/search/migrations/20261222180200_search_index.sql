@@ -1,5 +1,5 @@
 -- What has been indexed for search: one row per Run revision and embedding
--- model, and the items of that revision. See docs/data-model.md.
+-- model, and the items of that revision. See docs/search/data-model.md.
 
 -- migrate:up
 SET LOCAL lock_timeout = '5s';

@@ -1,5 +1,5 @@
 -- Searchable units, and the chunks search reads: text, vector and keyword
--- column. Needs pgvector. See docs/data-model.md.
+-- column. Needs pgvector. See docs/search/data-model.md.
 
 -- migrate:up
 SET LOCAL lock_timeout = '5s';

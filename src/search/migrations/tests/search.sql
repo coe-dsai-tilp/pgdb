@@ -218,6 +218,15 @@ SELECT pg_temp.refused('42501', $q$UPDATE search_item SET hidden = false$q$, 'se
 SELECT pg_temp.refused('42501', $q$UPDATE search_chunk SET chunk_text = 'x'$q$, 'search_worker');
 SELECT pg_temp.refused('23514', $q$UPDATE search_item SET hidden = false$q$);
 SELECT pg_temp.refused('23514', $q$UPDATE search_chunk SET chunk_text = 'x'$q$);
+-- A login of another service, when the services share one server, reads nothing.
+CREATE ROLE other_service;
+SELECT pg_temp.refused('42501', 'SELECT * FROM ' || t, 'other_service')
+  FROM unnest('{search_run,search_index,search_item,search_unit,search_chunk,search_grants(),search_run_access(),search_readable_items()}'::text[]) t;
+SELECT pg_temp.refused('42501', $q$SELECT * FROM search_by_keyword('learning', 'm', '1')$q$, 'other_service');
+SELECT pg_temp.refused('42501', $q$SELECT * FROM search_by_vector(array_fill(0.1::real, ARRAY[1024])::vector, 'm', '1')$q$, 'other_service');
+SELECT pg_temp.refused('42501',
+  $q$SELECT search_run_put(gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'running', 'open', 'all', NULL, 1, now())$q$,
+  'other_service');
 -- Nobody else can run any of our functions that read data.
 DO $$ BEGIN
   ASSERT NOT EXISTS (
