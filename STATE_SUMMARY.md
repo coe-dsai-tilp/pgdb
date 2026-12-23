@@ -5,12 +5,10 @@ As of 2026-12-23. Written so a new reader can pick up cold. Read
 
 ## Project
 
-The databases of the services of the platform, one folder per service. Core is
-the exception: its database, with users, courses, Runs, roles and permissions, is
-in `commons`.
-
-Content search is the first service here. The forum's database is a draft in
-`commons`.
+The databases of the services of the platform, one folder per service. Core, with
+users, courses, Runs, roles and permissions, came here from `commons` on 2026-12-23
+(see HANDOVER). Content search is the other service here. The forum's
+database is a draft in `commons`.
 
 v0.1.0 put the search tables in Core's database. Since 2026-12-22 search has a
 database of its own (issue 2, pull request 3), and since 2026-12-23 a folder of
@@ -22,6 +20,7 @@ its own. This is not released yet. How far apart the databases are hosted is ope
 | Area | Where | State |
 |------|-------|-------|
 | Architecture | `docs/architecture.md` | How the services are kept apart, what they get from Core, hosting |
+| Core | `src/core/`, `docs/core/` | 13 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
 | Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
 | Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
 | Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
@@ -55,7 +54,11 @@ Run on 2026-12-23:
 - Faults put in on purpose: 14 that the checks used to miss, on rights, start times
   and Run statuses, are now caught.
 
-What the checks cover:
+- Core, on 18.7 and 16.16, as an owner that is not a superuser:
+  `OK: 13 migrations`. The 41 checks of the `rbac`
+  repository pass on it, before and after the three new migrations.
+
+What the search checks cover:
 
 - Who finds what, by vector and by keyword: signed out, on-boarded, learner,
   author and takedown permissions, on Run, Course, Org and platform scope,

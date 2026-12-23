@@ -1,9 +1,9 @@
 # Data model
 
 Search over the content of Runs. Search is a service with its own database (see
-[architecture.md](../architecture.md)). Core,
-in [commons](https://github.com/coe-dsai-tilp/commons), owns users, courses,
-Runs, content, roles and permissions. `commons` is the authority. Where the two
+[architecture.md](../architecture.md)). Core
+([core/](../core/README.md)) owns users, courses, Runs, content, roles and
+permissions. [commons](https://github.com/coe-dsai-tilp/commons) is the authority. Where the two
 disagree, follow `commons`. Items marked _(assumed)_ need confirmation.
 
 The columns themselves are in the migrations in `src/search/migrations/`.

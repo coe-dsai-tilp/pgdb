@@ -17,11 +17,36 @@ the folder of the service, for example `docs/search/`.
   status changes in `commons`, change it here too.
 - No service shares a database with Core or with another service. Do not read a
   Core table, and do not add a foreign key to one.
-- A change that Core needs is asked of `commons`, and listed below until it is
-  made.
+- A change to Core's schema is a new migration in `src/core/`. A change to Core's
+  design or API is asked of `commons`, and listed below until it is made.
 - Never edit a migration that has run anywhere shared. Add a new one.
 - Doc style: plain, short sentences. No emojis. No em dashes. Mark a new default
   as `_(assumed)_`. Do not claim a decision that was not made.
+
+## Moving Core here
+
+Core's migrations are in `src/core/`, copied from `commons` at `71a7eb0`, with three
+new ones on top. Decided 2026-12-23: migrations have one source of truth, this
+repository. Until all of this is done there are two copies.
+
+1. **The API** reads `../commons/src/migrations`. Its `MIGRATIONS_DIRS` has to name
+   `src/core/migrations` of this repository instead. Replace the old folder, do not
+   add to it: the tool refuses the same version in two folders.
+2. **The API's five temporary migrations** (`db/migrations`) are to be made again
+   here, from their purpose and the documents of `commons`, and removed there. Until
+   then, order matters: if `20261221000400` runs after ours, it removes the Job kind
+   `guardian.notify` again (tried). Its `access_check()` also differs from the one of
+   the `rbac` repository, so one has to be chosen.
+3. **`rbac`** tests against a checkout of `commons` (`CORE_SRC`). Its checks pass on
+   the new schema.
+4. **The infrastructure** builds an image with `src/migrations/` and
+   `src/bootstrap/` of `commons`, and sets the folder in `infra/modules/maintenance`.
+5. **`commons`** still has its copy. What happens to it is for the instructor to
+   decide, once nothing uses it. Its `docs/api.md`, `docs/data-model.md` and
+   `src/API/api.json` need `last_auth_time`, the Job kinds and the three settings.
+
+Also pending: a constraint that an erased User has no `last_auth_time`, once the
+code that erases a User clears it.
 
 ## Needed from commons
 
@@ -85,7 +110,7 @@ Each of these belongs in `commons`, not here.
 ## First steps
 
 1. `git status`, then `git pull` on `develop`.
-2. Run `src/search/migrations/tests/run.sh`.
+2. Run `src/core/migrations/tests/run.sh` and `src/search/migrations/tests/run.sh`.
 
 ## Background on search
 

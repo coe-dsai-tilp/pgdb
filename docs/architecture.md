@@ -7,7 +7,7 @@ Items marked _(assumed)_ need confirmation.
 
 ```mermaid
 flowchart LR
-    subgraph core ["Core, in commons"]
+    subgraph core ["Core, in this repository"]
         capi[Core API]
         cdb[(Core database)]
         capi --> cdb
@@ -29,6 +29,9 @@ flowchart LR
     fapi -- "what may this caller do?" --> capi
 ```
 
+Core's database came here from `commons` on 2026-12-23, see
+[core/](core/README.md). It is still a database of its own.
+
 The databases exist, and the Core API is being built in
 [api](https://github.com/coe-dsai-tilp/api). The search service, the indexing
 worker and the forum service are not built.
@@ -45,6 +48,7 @@ what a caller may see is still open there, so rules 3 and 5 are _(assumed)_.
 3. **Permissions stay in Core.** The service asks Core on each request, passes
    the answer to its database for one transaction, and never stores it.
 4. **Each service has its own roles,** `<service>_app` and `<service>_worker`.
+   Core's is `commons_app`.
    Nobody else is given rights on its tables, so no service can read the tables of
    another, even on one server.
 5. **When Core is down, nobody's permissions can be checked.** So a service shows
