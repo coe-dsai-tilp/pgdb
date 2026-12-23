@@ -33,6 +33,7 @@ In [src/core/](../../src/core/):
 | `migrations/20261223150200_notice_forum` | Notices of kind `forum`, with `ref` and `idempotency_key` |
 | `migrations/20261223150300_audit_actions` | Six more audit actions |
 | `migrations/20261223190000_access_check` | The permission check, `access_check()`, with its helpers, and the role `commons_worker`. From `rbac` |
+| `migrations/20261223200000_audit_partitions_search_path` | Closes a way for the application to run code as the owner, through `audit_event_ensure_partitions()`. At most 24 months at a time |
 | `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
 | `schema.sql` | Dump of the whole database |
 

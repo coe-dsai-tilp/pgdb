@@ -1,7 +1,7 @@
 \restrict dbmate
 
--- Dumped from database version 18.0
--- Dumped by pg_dump version 18.0
+-- Dumped from database version 18.7
+-- Dumped by pg_dump version 18.7
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -130,13 +130,16 @@ END $$;
 
 CREATE FUNCTION public.audit_event_ensure_partitions(months_ahead integer DEFAULT 12) RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'pg_catalog', 'public'
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
     SET "TimeZone" TO 'Asia/Kolkata'
     AS $$
 DECLARE
   month timestamptz;
   part  text;
 BEGIN
+  IF months_ahead IS NULL OR months_ahead NOT BETWEEN 0 AND 24 THEN
+    RAISE EXCEPTION 'months_ahead must be from 0 to 24' USING ERRCODE = '22023';
+  END IF;
   FOR i IN 0 .. months_ahead LOOP
     month := date_trunc('month', now()) + make_interval(months => i);
     part := 'audit_event_' || to_char(month, 'YYYY_MM');
@@ -3450,4 +3453,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261223150100'),
     ('20261223150200'),
     ('20261223150300'),
-    ('20261223190000');
+    ('20261223190000'),
+    ('20261223200000');

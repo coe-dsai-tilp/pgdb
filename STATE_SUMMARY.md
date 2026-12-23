@@ -20,7 +20,7 @@ its own. This is not released yet. How far apart the databases are hosted is ope
 | Area | Where | State |
 |------|-------|-------|
 | Architecture | `docs/architecture.md` | How the services are kept apart, what they get from Core, hosting |
-| Core | `src/core/`, `docs/core/` | 18 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
+| Core | `src/core/`, `docs/core/` | 19 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
 | Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
 | Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
 | Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
@@ -72,6 +72,11 @@ Run on 2026-12-23:
 - By hand, on 18.0: the 41 checks of `rbac` (`fix/rbac-checks-on-real-core`) pass on
   this Core, in a copy without its own `access_check` file. With that file it stops,
   because the functions exist already. The API was not tested on it.
+- Core with `20261223200000`, on 18.7 and 16.16: `OK: 19 migrations`. Before it, the
+  application could run code as the owner through `audit_event_ensure_partitions()`,
+  and delete the audit log (tried). Five faults put in on purpose are caught. One is
+  a new function that runs as the owner without `pg_temp` last in its `search_path`.
+  Rolling it back gives the earlier schema. The API was not tested on it.
 
 What the search checks cover:
 
