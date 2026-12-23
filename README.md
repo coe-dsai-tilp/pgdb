@@ -3,12 +3,12 @@
 The databases of the MOOC platform of
 [coe-dsai-tilp](https://github.com/coe-dsai-tilp), one folder per service.
 
-Core is the exception. Its database, with users, courses, Runs, roles and
-permissions, is in [commons](https://github.com/coe-dsai-tilp/commons).
-`commons` is the authority. Where the two disagree, follow `commons`.
+The design is in [commons](https://github.com/coe-dsai-tilp/commons), which is the
+authority. Where the two disagree, follow `commons`.
 
 | Service | State | Read |
 |---------|-------|------|
+| Core | Users, courses, Runs, roles and permissions. Brought here from `commons`, which still has a copy _(the move is assumed)_ | [docs/core/](docs/core/README.md) |
 | Content search | Built and checked here. The service that uses it does not exist yet | [docs/search/](docs/search/README.md) |
 | Forum | A draft, in `commons` (`src/forum/`, `docs/forum/`). Whether it moves here is not decided | [commons](https://github.com/coe-dsai-tilp/commons/tree/develop/docs/forum) |
 
@@ -26,7 +26,8 @@ This repository holds schemas only. There is no application code here.
 
 ## Quick start
 
-This sets up the search database. You need:
+This sets up the search database. For Core, see
+[docs/core/](docs/core/README.md). You need:
 
 - PostgreSQL 16 or later (tested on 16.16 and 18.0), with `psql` and `pg_dump`
   on `PATH`.

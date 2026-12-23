@@ -1,0 +1,56 @@
+# Core
+
+The database of Core: Users, Orgs, roles and grants, Courses, Runs, uploads,
+Jobs, enrolments, certificates, audit events and platform settings.
+
+The migrations came from [commons](https://github.com/coe-dsai-tilp/commons)
+(`src/migrations`, at `71a7eb0`) on 2026-12-23. That they live here from now on is
+_(assumed)_. Until `commons` removes its copy there are two, so change Core's
+schema only here.
+
+What the tables mean stays in `commons`:
+
+| To learn | Read in commons |
+|----------|-----------------|
+| The tables and their rules | [docs/data-model.md](https://github.com/coe-dsai-tilp/commons/blob/develop/docs/data-model.md) |
+| The API, the Job kinds and the audit actions | [docs/api.md](https://github.com/coe-dsai-tilp/commons/blob/develop/docs/api.md) |
+
+A `docs/...` path in a comment of Core's SQL is a path in `commons`.
+
+## The files
+
+In [src/core/](../../src/core/):
+
+| File | Content |
+|------|---------|
+| `migrations/20261211*` | The ten files from `commons` |
+| `migrations/20261223120000_app_user_last_auth_time` | The last sign-in of a User, for the `user.login` event (API audit, M16) |
+| `migrations/20261223120100_job_kind_guardian_notify` | The Job kinds `guardian.notify` (M18) and `notice.fanout` |
+| `migrations/20261223120200_seed_paging_settings` | Three paging limits as platform settings (M22) |
+| `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
+| `schema.sql` | Dump of the whole database |
+
+**Do not edit the ten files, not even a comment.** The API's migration tool stores
+a checksum of each file it applies, and stops if the file has changed.
+
+## Where Core differs from the other services
+
+- Its role is `commons_app`, not `core_app`. The `rbac` and `api` repositories and
+  the infrastructure code use that name.
+- Not every table has `meta`. Adding it is pending in the `commons` handover.
+- Its checks need no pgvector.
+
+## Set up and check
+
+```sh
+export DATABASE_URL="postgres://USER:PASSWORD@localhost:5432/core_dev?sslmode=disable"
+export DBMATE_MIGRATIONS_DIR=src/core/migrations
+
+dbmate --no-dump-schema up
+```
+
+To check a change, on a throwaway PostgreSQL:
+
+```sh
+src/core/migrations/tests/run.sh
+```
