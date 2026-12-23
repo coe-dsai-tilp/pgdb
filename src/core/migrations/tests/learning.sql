@@ -66,6 +66,8 @@ SELECT pg_temp.refused($q$UPDATE audit_event SET detail = '{"x": 1}'$q$);
 SELECT pg_temp.refused($q$DELETE FROM audit_event$q$);
 SELECT pg_temp.refused($q$TRUNCATE audit_event$q$);
 SELECT pg_temp.refused($q$INSERT INTO audit_event (action) VALUES ('user.nope')$q$);
+INSERT INTO audit_event (action) SELECT unnest('{org.create,revision.build,qb.build,
+  enrolment.complete,enrolment.certify,notice.create}'::text[]);
 SELECT pg_temp.refused($q$INSERT INTO audit_event (action, object_type)
   VALUES ('user.read', 'user')$q$);
 

@@ -11,7 +11,9 @@ mig=$(dirname "$here")
 tmp=$(mktemp -d)
 trap 'pg_ctl -D "$tmp/data" -m immediate stop >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
 
-initdb -D "$tmp/data" -U postgres -A trust >/dev/null
+# ICU and UTF-8, so that the result does not depend on the locale of this machine.
+initdb -D "$tmp/data" -U postgres -A trust -E UTF8 --locale-provider=icu \
+  --icu-locale=und >/dev/null
 pg_ctl -D "$tmp/data" -l "$tmp/log" -o "-k $tmp -c listen_addresses=" -w start >/dev/null
 export PGHOST="$tmp" PGUSER=postgres PGDATABASE=core
 psql -q -d postgres -c "CREATE ROLE core_owner LOGIN CREATEROLE"
