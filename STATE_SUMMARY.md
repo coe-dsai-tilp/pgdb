@@ -54,7 +54,8 @@ Run on 2026-12-23:
 - Faults put in on purpose: 14 that the checks used to miss, on rights, start times
   and Run statuses, are now caught.
 
-- Core, on 18.7 and 16.16: `OK: 13 migrations`. The 41 checks of the `rbac`
+- Core, on 18.7 and 16.16, as an owner that is not a superuser:
+  `OK: 13 migrations`. The 41 checks of the `rbac`
   repository pass on it, before and after the three new migrations.
 
 What the search checks cover:

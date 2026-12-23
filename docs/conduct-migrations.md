@@ -13,8 +13,8 @@ for example [search/migrations.md](search/migrations.md).
 - PostgreSQL 16 or later _(assumed)_.
 - The role that runs the migrations owns the database and may create roles.
 - The connection comes from `DATABASE_URL`, one per service. Never commit it.
-- Every service has its own database. The migrations of one never run in the
-  database of another, or in Core's.
+- Every service, Core included, has its own database. The migrations of one never
+  run in the database of another.
 
 For search:
 
@@ -70,7 +70,8 @@ Never rename or retype a column in place.
 
 ## Schema conventions
 
-The same as in `commons`.
+The same as in `commons`. Where Core's older tables differ, see
+[core/README.md](core/README.md).
 
 - Table and column names are `snake_case`. Tables are singular.
 - `id uuid PRIMARY KEY DEFAULT gen_random_uuid()`.
@@ -87,8 +88,10 @@ The same as in `commons`.
   erased with the parent.
 - Rules the data model asks the database to enforce are constraints or triggers.
   Triggers raise with SQLSTATE `23514` and a stable message.
-- Core's ids are plain `uuid` columns, with no foreign key to Core.
-- A value that Core owns, such as a Run's status, has no `CHECK` here. A value
+- In the other services, Core's ids are plain `uuid` columns, with no foreign key
+  to Core.
+- A value that Core owns, such as a Run's status, has no `CHECK` in the other
+  services. A value
   that a service does not know must hide the content, not stop the copy.
 
 ## Roles

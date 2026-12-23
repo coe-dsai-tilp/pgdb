@@ -13,6 +13,7 @@ What the tables mean stays in `commons`:
 | To learn | Read in commons |
 |----------|-----------------|
 | The tables and their rules | [docs/data-model.md](https://github.com/coe-dsai-tilp/commons/blob/develop/docs/data-model.md) |
+| Retention, cleanup and the first platform admin | [docs/conduct-migrations.md](https://github.com/coe-dsai-tilp/commons/blob/develop/docs/conduct-migrations.md) |
 | The API, the Job kinds and the audit actions | [docs/api.md](https://github.com/coe-dsai-tilp/commons/blob/develop/docs/api.md) |
 
 A `docs/...` path in a comment of Core's SQL is a path in `commons`.
@@ -37,7 +38,7 @@ a checksum of each file it applies, and stops if the file has changed.
 
 - Its role is `commons_app`, not `core_app`. The `rbac` and `api` repositories and
   the infrastructure code use that name.
-- Not every table has `meta`. Adding it is pending in the `commons` handover.
+- Only `app_user`, `course` and `run` have `meta`. Adding it is pending in the `commons` handover.
 - Its checks need no pgvector.
 
 ## Set up and check
