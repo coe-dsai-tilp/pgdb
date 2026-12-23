@@ -5,8 +5,8 @@ Jobs, enrolments, certificates, audit events and platform settings.
 
 The migrations came from [commons](https://github.com/coe-dsai-tilp/commons)
 (`src/migrations`, at `71a7eb0`) on 2026-12-23. Migrations have one source of
-truth, and it is this repository _(decided 2026-12-23)_. Until `commons` removes its
-copy there are two, so change Core's schema only here.
+truth, and it is this repository _(decided 2026-12-23)_. `commons` still has
+its copy, so change Core's schema only here.
 
 What the tables mean stays in `commons`:
 

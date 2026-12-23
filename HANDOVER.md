@@ -41,7 +41,8 @@ repository. Until all of this is done there are two copies.
    the new schema.
 4. **The infrastructure** builds an image with `src/migrations/` and
    `src/bootstrap/` of `commons`, and sets the folder in `infra/modules/maintenance`.
-5. **`commons`** removes its copy, last. Its `docs/api.md`, `docs/data-model.md` and
+5. **`commons`** still has its copy. What happens to it is for the instructor to
+   decide, once nothing uses it. Its `docs/api.md`, `docs/data-model.md` and
    `src/API/api.json` need `last_auth_time`, the Job kinds and the three settings.
 
 Also pending: a constraint that an erased User has no `last_auth_time`, once the
