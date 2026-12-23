@@ -33,15 +33,31 @@ repository. Until all of this is done there are two copies.
    `src/core/migrations` of this repository instead. Replace the old folder, do not
    add to it: the tool refuses the same version in two folders.
 2. **The API's five temporary migrations** (`db/migrations`) are made again here, as
-   `20261223150000` to `20261223150300`, except `access_check()`. The API's version
-   differs from the one of the `rbac` repository, so one has to be chosen. Until
-   then the API keeps its own, alone in a new file. It removes the five files when it
-   switches: with both, `up` stops, because `display_name` exists already (tried). A
-   database that has the five must be made again.
+   `20261223150000` to `20261223150300`. `access_check()` is the one of the `rbac`
+   repository (decided 2026-12-23, issues 6 and 9), in `20261223190000`. It takes the
+   scope chain as one `jsonb` array, so the API has to change its calls. It also
+   refuses a User who is not active, and a platform grant always counts, even if the
+   chain does not name the platform. The API removes
+   the five files when it switches, and not before this migration is there. With
+   both, `up` stops, because `display_name` exists already (tried). A database that
+   has the five must be made again.
    Not taken over: the audit object types `job` and `notice`, which the API no longer
    writes and `docs/api.md` does not list.
-3. **`rbac`** tests against a checkout of `commons` (`CORE_SRC`). Its checks pass on
-   the new schema.
+3. **`rbac`** tests against a checkout of `commons` (`CORE_SRC`). To switch, it
+   removes its `20261221000500_access_check.sql`, because the functions exist here. It
+   also removes what else is here now: the grants and revokes of `EXECUTE` in
+   `20261221000700`, and the role and its `USAGE` in `20261221000100`. Left in, a
+   rollback of those files takes away the rights given here, and every permission
+   check fails (tried).
+   Its `tests/run.sh` has to read `src/core/migrations`, and must no longer expect a
+   rollback to remove these functions. Its CI uses a small copy of Core
+   (`tests/fixture/`), which does not have them, so it has to use this Core instead.
+   Apply all of Core first, then `rbac`: its versions are older than
+   `20261223190000`, and in one folder they would run before it and fail.
+   Its other migrations are not here yet: the rights of `commons_worker` on tables,
+   the row-level policies, the forum's roles and the rules for grants. Turn the
+   policies on only when the API sets `commons.user_id` in every transaction. Without
+   it `commons_app` sees no enrolments, for example.
 4. **The infrastructure** builds an image with `src/migrations/` and
    `src/bootstrap/` of `commons`, and sets the folder in `infra/modules/maintenance`.
 5. **`commons`** still has its copy. What happens to it is for the instructor to

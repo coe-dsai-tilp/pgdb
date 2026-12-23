@@ -1,7 +1,7 @@
 \restrict dbmate
 
--- Dumped from database version 18.7
--- Dumped by pg_dump version 18.7
+-- Dumped from database version 18.0
+-- Dumped by pg_dump version 18.0
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -14,6 +14,24 @@ SET check_function_bodies = false;
 SET xmloption = content;
 SET client_min_messages = warning;
 SET row_security = off;
+
+--
+-- Name: access_check(uuid, text, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.access_check(p_user uuid, p_permission text, p_chain jsonb) RETURNS boolean
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+  SELECT role_has(
+    p_user,
+    p_permission,
+    (SELECT (e ->> 'id')::uuid FROM jsonb_array_elements(p_chain) e WHERE e ->> 'type' = 'run'    LIMIT 1),
+    (SELECT (e ->> 'id')::uuid FROM jsonb_array_elements(p_chain) e WHERE e ->> 'type' = 'course' LIMIT 1),
+    (SELECT (e ->> 'id')::uuid FROM jsonb_array_elements(p_chain) e WHERE e ->> 'type' = 'org'    LIMIT 1)
+  )
+$$;
+
 
 --
 -- Name: app_user_apaar_lock(); Type: FUNCTION; Schema: public; Owner: -
@@ -146,6 +164,17 @@ $$;
 
 
 --
+-- Name: core_uid(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.core_uid() RETURNS uuid
+    LANGUAGE sql STABLE
+    AS $$
+  SELECT nullif(current_setting('commons.user_id', true), '')::uuid
+$$;
+
+
+--
 -- Name: forbid_change(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -186,6 +215,32 @@ BEGIN
   END IF;
   RETURN NEW;
 END $$;
+
+
+--
+-- Name: role_has(uuid, text, uuid, uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.role_has(p_user uuid, p_permission text, p_run uuid, p_course uuid, p_org uuid) RETURNS boolean
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+  SELECT EXISTS (
+    SELECT 1
+      FROM role_grant g
+      JOIN role r     ON r.id = g.role_id
+      JOIN app_user u ON u.id = g.user_id
+     WHERE g.user_id = p_user
+       AND u.status = 'active'
+       AND r.permissions ? p_permission
+       AND g.valid_from <= now()
+       AND (g.valid_to IS NULL OR g.valid_to > now())
+       AND (g.scope_type = 'platform'
+         OR (g.scope_type = 'run'    AND p_run    IS NOT NULL AND g.scope_id = p_run)
+         OR (g.scope_type = 'course' AND p_course IS NOT NULL AND g.scope_id = p_course)
+         OR (g.scope_type = 'org'    AND p_org    IS NOT NULL AND g.scope_id = p_org))
+  )
+$$;
 
 
 --
@@ -236,6 +291,24 @@ END $$;
 
 
 --
+-- Name: run_scope_has(uuid, text, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.run_scope_has(p_user uuid, p_permission text, p_run uuid) RETURNS boolean
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+  SELECT EXISTS (
+    SELECT 1
+      FROM run r
+      JOIN course c ON c.id = r.course_id
+     WHERE r.id = p_run
+       AND role_has(p_user, p_permission, r.id, c.id, r.org_id)
+  )
+$$;
+
+
+--
 -- Name: set_updated_at(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -246,6 +319,27 @@ BEGIN
   NEW.updated_at := now();
   RETURN NEW;
 END $$;
+
+
+--
+-- Name: user_permissions(uuid, text[]); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.user_permissions(p_user uuid, p_names text[] DEFAULT NULL::text[]) RETURNS TABLE(permission text, scope_type text, scope_id uuid)
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+  SELECT DISTINCT p.permission, g.scope_type, g.scope_id
+    FROM role_grant g
+    JOIN role r     ON r.id = g.role_id
+    JOIN app_user u ON u.id = g.user_id
+   CROSS JOIN LATERAL jsonb_array_elements_text(r.permissions) AS p (permission)
+   WHERE g.user_id = p_user
+     AND u.status = 'active'
+     AND g.valid_from <= now()
+     AND (g.valid_to IS NULL OR g.valid_to > now())
+     AND (p_names IS NULL OR p.permission = ANY (p_names))
+$$;
 
 
 SET default_tablespace = '';
@@ -3355,4 +3449,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261223150000'),
     ('20261223150100'),
     ('20261223150200'),
-    ('20261223150300');
+    ('20261223150300'),
+    ('20261223190000');
