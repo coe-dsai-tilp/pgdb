@@ -1,28 +1,33 @@
 # State summary
 
-As of 2026-12-22. Written so a new reader can pick up cold. Read
+As of 2026-12-23. Written so a new reader can pick up cold. Read
 [HANDOVER.md](HANDOVER.md) next.
 
 ## Project
 
-Search over the content of Runs, as a service with its own database. Core, in
-`commons`, owns users, courses, Runs, content, roles and permissions. This
-repository holds the search tables and the functions that search with Core's
-access rules.
+The databases of the services of the platform, one folder per service. Core is
+the exception: its database, with users, courses, Runs, roles and permissions, is
+in `commons`.
 
-v0.1.0 needed Core in the same database. Since 2026-12-22 it does not, so that a
-crash in one service does not affect the others (issue 2).
+Content search is the first service here. The forum's database is a draft in
+`commons`.
+
+v0.1.0 put the search tables in Core's database. Since 2026-12-22 search has a
+database of its own (issue 2, pull request 3), and since 2026-12-23 a folder of
+its own. This is not released yet. How far apart the databases are hosted is open
+(issue 4), and nothing here depends on it.
 
 ## What exists
 
 | Area | Where | State |
 |------|-------|-------|
-| Migrations | `src/migrations/` | 5 files, `dbmate`. Dump in `src/schema.sql`. Checks pass |
-| Checks | `src/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
-| Data model | `docs/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
+| Architecture | `docs/architecture.md` | How the services are kept apart, what they get from Core, hosting |
+| Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
+| Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
+| Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
 | Conduct | `docs/conduct*.md` | General, migrations |
 
-## Tables
+## Search tables
 
 | Table | Holds |
 |-------|-------|
@@ -32,16 +37,37 @@ crash in one service does not affect the others (issue 2).
 | `search_unit` | The text a model wrote from each part of an item, kept in S3 |
 | `search_chunk` | Chunks with their vector and keyword column. This is what search reads |
 
-## Checks, last run 2026-12-22
+## Checks
 
-- On PostgreSQL 18.0 with pgvector 0.8, without Core: the 5 migrations applied,
-  rolled back with nothing left, and re-applied. `OK: 5 migrations`.
+Run on 2026-12-23:
+
+- On PostgreSQL 18.0 with pgvector 0.8.6, and on 16.16 with pgvector 1.0.0,
+  without Core: the 5 migrations applied, rolled back with nothing left, and
+  re-applied. `OK: 5 migrations`.
+- By hand, on both versions: Core, the forum and search as three databases on one
+  server. All installed, and the checks of search and of the forum passed. The
+  logins of Core and the forum could read no search table, and the search login
+  could not read the Core and forum tables tried.
+- The move into folders did not change the schema.
+- By hand, on 18.0: a second version of the decision table, written separately from
+  `commons`, against keyword search. For 6,000 random callers and 7,989 made-up
+  Runs, no difference. It shares the assumption that a Run with no start is open.
+- Faults put in on purpose: 14 that the checks used to miss, on rights, start times
+  and Run statuses, are now caught.
+
+What the checks cover:
+
 - Who finds what, by vector and by keyword: signed out, on-boarded, learner,
   author and takedown permissions, on Run, Course, Org and platform scope,
   against every row of the decision table that search can meet.
 - A late answer from Core does not undo a newer one. A status that search does
   not know hides the Run. Permissions that cannot be read stop the search.
-- `search_app` can read no table. The worker cannot edit an item or a chunk.
+- `search_app` can read no table. The worker cannot edit an item or a chunk. A
+  login of another service can read no search table and call no search function.
+- The complete list of rights on the search tables and functions.
+
+Run on 2026-12-22, on PostgreSQL 18.0, and not repeated since:
+
 - Breaking a rule makes the checks fail: tried for hidden items, suspended Runs,
   Course scope, start times, late answers, function privileges and the order of
   results.
@@ -53,14 +79,17 @@ crash in one service does not affect the others (issue 2).
   the planner chose an exact scan for vectors. Made to use the HNSW index, on
   8,000 chunks of which a caller could read 160, it gave the same 100 results in
   the same order.
-- All of this runs as a database owner that is not a superuser, once a superuser
-  has created the `vector` extension.
-- Not tested: speed and search quality on real data, and anything with Core. The
-  search service and the indexing worker do not exist yet.
+
+The migrations run as a database owner that is not a superuser, once a superuser
+has created the `vector` extension.
+
+Not tested: search on a machine of its own or on RDS, speed and search
+quality on real data, and anything with a running Core. The search service and the
+indexing worker do not exist yet.
 
 ## Audit
 
-Findings of the migrations audit in `commons` that this change answers: M1
+Findings of the migrations audit in `commons` that pull request 3 answers: M1
 (own database), M2 (no direct access to the text), M3 (no copy of Core's
 permission check), M8, M9, M10, M13 and M18. M4 in part: no Core table is read,
 but the Run statuses and access values are still named here. M5 and M6 stay: the

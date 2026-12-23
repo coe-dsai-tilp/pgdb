@@ -1,25 +1,26 @@
 # Conduct: database migrations
 
-Rules for changing the database schema. Companion to [conduct.md](conduct.md).
-They follow `docs/conduct-migrations.md` in `commons`, cut down to what applies
-here.
+Rules for changing the schema of any service here. Companion to
+[conduct.md](conduct.md). They follow `docs/conduct-migrations.md` in `commons`,
+cut down to what applies here. What belongs to one service is in its own folder,
+for example [search/migrations.md](search/migrations.md).
 
 ## Tool
 
 - [dbmate](https://github.com/amacneil/dbmate). One binary, plain SQL.
-- Migrations live in `src/migrations/`. The schema dump is `src/schema.sql`.
-- PostgreSQL 16 or later _(assumed)_, with pgvector 0.8 or later, for the HNSW
-  index and its iterative scan.
-- The role that runs the migrations owns the database and may create roles. Only
-  a superuser can create the `vector` extension. For any other role, an
-  administrator creates it first, and the migration then leaves it as it is.
-- The connection comes from `DATABASE_URL`. Never commit it.
-- Search has its own database. Core's migrations never run in it, and these
-  never run in Core's.
+- Migrations live in `src/<service>/migrations/`. The schema dump is
+  `src/<service>/schema.sql`.
+- PostgreSQL 16 or later _(assumed)_.
+- The role that runs the migrations owns the database and may create roles.
+- The connection comes from `DATABASE_URL`, one per service. Never commit it.
+- Every service has its own database. The migrations of one never run in the
+  database of another, or in Core's.
+
+For search:
 
 ```sh
-export DBMATE_MIGRATIONS_DIR=src/migrations
-export DBMATE_SCHEMA_FILE=src/schema.sql
+export DBMATE_MIGRATIONS_DIR=src/search/migrations
+export DBMATE_SCHEMA_FILE=src/search/schema.sql
 
 dbmate new add_search_thing   # new file
 dbmate up                     # apply pending, then dump the schema
@@ -30,14 +31,12 @@ dbmate rollback               # development only
 ## Files
 
 - Name: `YYYYMMDDHHMMSS_short_name.sql`, as `dbmate new` makes it.
-- Tables and functions start with `search_`. The two shared trigger functions,
-  `set_updated_at()` and `forbid_change()`, have the names used in `commons`.
 - One concern per file.
 - Every file has `-- migrate:up` and `-- migrate:down`.
 - A migration that has reached `develop` and run anywhere shared is never
   edited. Write a new one.
-- Commit `src/schema.sql` with the migration, so review sees the result.
-- Update [data-model.md](data-model.md) in the same change.
+- Commit `schema.sql` with the migration, so review sees the result.
+- Update the data model of the service in the same change.
 
 ## Up and down in one file
 
@@ -90,31 +89,21 @@ The same as in `commons`.
   Triggers raise with SQLSTATE `23514` and a stable message.
 - Core's ids are plain `uuid` columns, with no foreign key to Core.
 - A value that Core owns, such as a Run's status, has no `CHECK` here. A value
-  that search does not know must hide the Run, not stop the copy.
+  that a service does not know must hide the content, not stop the copy.
 
 ## Roles
 
-- `search_app` is for the search API. It may only call `search_by_vector()` and
-  `search_by_keyword()`.
-- `search_worker` is for the indexing worker. Each migration grants it what it
-  needs, table by table.
+- `<service>_app` is for the API of the service, and `<service>_worker` for its
+  worker. Each gets only what it needs.
 - Both are `NOLOGIN` groups. Login users come from the infrastructure code.
-- A function that reads the tables for `search_app` is `SECURITY DEFINER`, with a
-  fixed `search_path`. Every search function is revoked from `PUBLIC`.
+- Roles belong to the whole server, not to one database. So their names start
+  with the service, a migration creates them only if they are missing, and a
+  rollback leaves them.
 
 ## Checking a change
 
-```sh
-src/migrations/tests/run.sh
-```
-
-It starts a throwaway PostgreSQL, applies every migration, rolls them all back,
-checks that no table or function is left, applies them again, and runs the
-checks. It needs `initdb`, `pg_ctl`, `psql`, `pg_dump` and `dbmate` on `PATH`,
-and pgvector installed. It does not need `commons`.
-
-To refresh the schema dump in the same run:
+Each service has a `tests/run.sh`, which works on a throwaway PostgreSQL:
 
 ```sh
-SCHEMA_FILE=$PWD/src/schema.sql src/migrations/tests/run.sh
+src/search/migrations/tests/run.sh
 ```

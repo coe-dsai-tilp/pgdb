@@ -218,6 +218,15 @@ SELECT pg_temp.refused('42501', $q$UPDATE search_item SET hidden = false$q$, 'se
 SELECT pg_temp.refused('42501', $q$UPDATE search_chunk SET chunk_text = 'x'$q$, 'search_worker');
 SELECT pg_temp.refused('23514', $q$UPDATE search_item SET hidden = false$q$);
 SELECT pg_temp.refused('23514', $q$UPDATE search_chunk SET chunk_text = 'x'$q$);
+-- A login of another service, when the services share one server, reads nothing.
+CREATE ROLE other_service;
+SELECT pg_temp.refused('42501', 'SELECT * FROM ' || t, 'other_service')
+  FROM unnest('{search_run,search_index,search_item,search_unit,search_chunk,search_grants(),search_run_access(),search_readable_items()}'::text[]) t;
+SELECT pg_temp.refused('42501', $q$SELECT * FROM search_by_keyword('learning', 'm', '1')$q$, 'other_service');
+SELECT pg_temp.refused('42501', $q$SELECT * FROM search_by_vector(array_fill(0.1::real, ARRAY[1024])::vector, 'm', '1')$q$, 'other_service');
+SELECT pg_temp.refused('42501',
+  $q$SELECT search_run_put(gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'running', 'open', 'all', NULL, 1, now())$q$,
+  'other_service');
 -- Nobody else can run any of our functions that read data.
 DO $$ BEGIN
   ASSERT NOT EXISTS (
@@ -225,6 +234,50 @@ DO $$ BEGIN
      WHERE p.pronamespace = 'public'::regnamespace AND p.proname LIKE 'search\_%' AND a.grantee = 0),
     'a search function is open to PUBLIC';
 END $$;
+
+-- The complete list of rights on the tables and functions of search. A new right
+-- must be added here on purpose.
+SELECT pg_temp.eq('rights', (SELECT string_agg(x, ' ' ORDER BY x COLLATE "C") FROM (
+  SELECT c.relname || ':' || coalesce(r.rolname, 'PUBLIC') || ':' || string_agg(left(a.privilege_type, 3), ',' ORDER BY a.privilege_type) AS x
+    FROM pg_class c, aclexplode(c.relacl) a LEFT JOIN pg_roles r ON r.oid = a.grantee
+   WHERE c.relnamespace = 'public'::regnamespace AND c.relname LIKE 'search\_%' AND a.grantee <> c.relowner GROUP BY c.relname, r.rolname
+  UNION ALL
+  SELECT p.proname || ':' || coalesce(r.rolname, 'PUBLIC')
+    FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a LEFT JOIN pg_roles r ON r.oid = a.grantee
+   WHERE p.pronamespace = 'public'::regnamespace AND p.proname LIKE 'search\_%' AND a.grantee <> p.proowner) s),
+  'search_by_keyword:search_app search_by_vector:search_app search_chunk:search_worker:DEL,INS,SEL search_index:search_worker:DEL,INS,SEL,UPD '
+  'search_item:search_worker:DEL,INS,SEL search_run:search_worker:SEL search_run_put:search_worker search_unit:search_worker:DEL,INS,SEL,UPD');
+DO $$ BEGIN
+  ASSERT NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attacl IS NOT NULL AND attrelid IN
+    (SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname LIKE 'search\_%')), 'a column has rights of its own';
+  ASSERT NOT has_schema_privilege('other_service', 'public', 'CREATE'), 'anyone can create in public';
+  ASSERT NOT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname LIKE 'search\_%' AND prosecdef
+    AND NOT coalesce('search_path=public, pg_temp' = ANY (proconfig), false)), 'a definer function has no fixed search_path';
+END $$;
+-- Rows 2, 6 and 11 before a Run starts, the other statuses, and an item that
+-- starts before its Run. A learner waits for the start even in an open Run,
+-- because row 6 comes before row 7.
+SELECT pg_temp.run('d1', 'running',   'open',    'all',         now() + interval '9 days', 1);
+SELECT pg_temp.run('d2', 'running',   'preview', 'run_auditor', now() + interval '9 days', 1);
+SELECT pg_temp.run('d3', 'enrolling', 'open',    'all', NULL, 1);
+SELECT pg_temp.run('d4', 'submitted', 'open',    'all', NULL, 1);
+SELECT pg_temp.run('d5', 'scheduled', 'open',    'all', NULL, 1);
+INSERT INTO search_index (run_id, rev_no, embedding_model_id, embedding_model_version, status, finished_at)
+SELECT run_id, 1, 'n', '1', 'succeeded', now() FROM search_run WHERE run_id::text LIKE '%d_';
+INSERT INTO search_item (run_id, rev_no, item_id, kind, preview, starts_at)
+SELECT run_id, 1, right(run_id::text, 2), 'pdf', true, NULL::timestamptz FROM search_run WHERE run_id::text LIKE '%d_'
+UNION ALL SELECT pg_temp.id('d1'), 1, 'd1-early', 'pdf', true, now() - interval '1 day';
+INSERT INTO search_chunk (search_index_id, run_id, rev_no, search_item_id, chunk_no, chunk_kind, anchor, chunk_text, embedding)
+SELECT x.id, i.run_id, 1, i.id, 0, 'summary', '{}', 'learning', array_fill(0.1::real, ARRAY[1024])::vector
+  FROM search_index x JOIN search_item i USING (run_id) WHERE x.embedding_model_id = 'n';
+CREATE FUNCTION pg_temp.found_n(grants jsonb) RETURNS text LANGUAGE sql AS $$
+  SELECT set_config('search.grants', grants::text, true);
+  SELECT string_agg(item_id, ',' ORDER BY item_id) FROM search_by_keyword('learning', 'n', '1', 100) $$;
+SELECT pg_temp.eq('signed out, n', pg_temp.found_n('[]'), 'd1,d1-early,d3,d5');
+SELECT pg_temp.eq('learner before the start', pg_temp.found_n(pg_temp.g('{content.read_enrolled}', 'run', pg_temp.id('d1'))), 'd1-early,d3,d5');
+SELECT pg_temp.eq('auditor before the start', pg_temp.found_n(pg_temp.g('{preview.read}', 'platform')), 'd1,d1-early,d3,d5');
+SELECT pg_temp.eq('approver', pg_temp.found_n(pg_temp.g('{run.approve}', 'run', pg_temp.id('d2'))), 'd1,d1-early,d2,d3,d5');
+SELECT set_config('search.grants', '', true);
 
 -- Constraints.
 SELECT pg_temp.refused('23503', $q$INSERT INTO search_index (run_id, rev_no, embedding_model_id, embedding_model_version)

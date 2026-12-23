@@ -1,7 +1,8 @@
 # Handover
 
 For the next person. Read [STATE_SUMMARY.md](STATE_SUMMARY.md) first, then
-`docs/data-model.md`, `docs/conduct.md` and `docs/conduct-migrations.md`.
+`docs/architecture.md`, `docs/conduct.md` and `docs/conduct-migrations.md`, then
+the folder of the service, for example `docs/search/`.
 
 ## Rules (keep them)
 
@@ -14,8 +15,8 @@ For the next person. Read [STATE_SUMMARY.md](STATE_SUMMARY.md) first, then
   Run settings (`search_run`), and the decision table of `docs/api.md`, flow 3
   (`search_readable_items()`). When that table, a permission name or a Run
   status changes in `commons`, change it here too.
-- Core and search never share a database. Do not read a Core table, and do not
-  add a foreign key to one.
+- No service shares a database with Core or with another service. Do not read a
+  Core table, and do not add a foreign key to one.
 - A change that Core needs is asked of `commons`, and listed below until it is
   made.
 - Never edit a migration that has run anywhere shared. Add a new one.
@@ -24,20 +25,24 @@ For the next person. Read [STATE_SUMMARY.md](STATE_SUMMARY.md) first, then
 
 ## Needed from commons
 
-Content search is part of the platform, but the `commons` documents do not
-describe it yet. They design catalogue search only (`POST /courses/search`).
+`commons` describes content search since 2026-12-22 (`docs/services-split.md`,
+section 11): an independent service with its own database, like the forum. It
+lists as not decided how search gets content and changes from Core, and how it
+knows what a caller may see. The answers here follow the forum draft
+_(assumed)_.
 
 Each of these belongs in `commons`, not here.
 
-- That search is a service with its own database server. Infra decision D2 puts
-  Core and the forum on one server.
-- The copy of Run settings in `search_run`. `docs/api-internal.md` says nothing
-  from Core is cached beyond one request. The copy holds no permissions, but it
-  needs to be allowed there.
+- The instructor's confirmation of the copy of Run settings in `search_run`. Issue
+  2 stays open until then. `docs/api-internal.md` forbids a permission snapshot,
+  and says nothing is cached beyond one request. The copy holds no permissions,
+  and the forum draft also keeps names and ids from Core. But these settings help
+  decide who finds what, so the copy needs to be allowed there.
 - A Core call that gives the status, access, start, current revision, Course and
   Org of several Runs at once. `GET /internal/runs/{run}/scope` gives only ids
   and names.
-- Search as a caller of Core, with its own service credential.
+- Search as a caller of Core, with its own service credential
+  (`docs/api-internal.md`), and search in the infrastructure plan (`infra/`).
 - The network paths from search to Core, to its database and to S3.
 - A way to hide one item at once, without a new revision. Today an item is
   hidden by a new revision that marks it `hidden`, or the whole Run is
@@ -45,12 +50,18 @@ Each of these belongs in `commons`, not here.
 
 ## Needed from the API
 
-- Its migration tool also applies the migrations of this repository to Core's
-  database, when it finds them in `database/pgdb`. That has to go. The first
-  migration here fails there, because Core already has `set_updated_at()`.
+- Its migration tool looks for the migrations of this repository in
+  `database/pgdb/src/migrations`, to apply them to Core's database. Since the move
+  into folders it finds none there on `develop`, and skips them. `master` has the
+  files of v0.1.0 there until the next release. Do not point the tool at
+  `src/search/migrations`: those are for the search database only, and fail in
+  Core's, which already has `set_updated_at()`. The step should be removed.
 
-## Pending in src/
+## Pending in src/search/
 
+- Keep the old revision of a Run searchable until the new one is indexed, but hide
+  what the new one hides. Rabeeh offered to do this. Today a Run has no results in
+  between.
 - A function to delete the indexes of old revisions. Today they are kept, and
   only the current revision is searched.
 - Search speed on real data, and whether the HNSW index is used then.
@@ -59,18 +70,24 @@ Each of these belongs in `commons`, not here.
 ## Open decisions
 
 1. Who builds the search service and the indexing worker. This repository holds
-   only the database. What the service must do is in `docs/data-model.md`.
+   only the database. What the service must do is in
+   `docs/search/data-model.md`.
 2. How old the copy of a Run may be before search stops using it.
    `search_run.checked_at` has the time of the last answer from Core.
 3. The embedding model. The vector column is fixed at 1024 dimensions.
 4. Whether old revisions should stay searchable for their learners.
+5. How far apart the databases are hosted (issue 4). See `docs/architecture.md`,
+   "Hosting". Decide before real data goes in.
+6. Whether the forum's database work moves here from `commons`.
+7. Whether Core also tells search about changes, with the regular check as a
+   backup.
 
 ## First steps
 
 1. `git status`, then `git pull` on `develop`.
-2. Run `src/migrations/tests/run.sh`.
+2. Run `src/search/migrations/tests/run.sh`.
 
-## Background
+## Background on search
 
 - The old search design is kept: units, chunks, vectors, keyword search, the
   indexes, model tracking and anchors.

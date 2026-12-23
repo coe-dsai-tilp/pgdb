@@ -1,11 +1,12 @@
 # Data model
 
-Search over the content of Runs. Search is a service with its own database. Core,
+Search over the content of Runs. Search is a service with its own database (see
+[architecture.md](../architecture.md)). Core,
 in [commons](https://github.com/coe-dsai-tilp/commons), owns users, courses,
 Runs, content, roles and permissions. `commons` is the authority. Where the two
 disagree, follow `commons`. Items marked _(assumed)_ need confirmation.
 
-The columns themselves are in the migrations in `src/migrations/`.
+The columns themselves are in the migrations in `src/search/migrations/`.
 
 ## The idea
 
@@ -38,9 +39,10 @@ Search reads no table of Core and has no foreign key to one.
 | Each Run's status, access and current revision | The worker asks Core regularly, and stores the answer with `search_run_put()` | In `search_run` |
 | The items of a revision | The worker reads the revision's manifest | In `search_item` |
 
-The worker asks Core. Core never calls search, so it never waits for it. The copy
+The worker asks Core, so Core never waits for search. Whether Core also tells
+search about changes is open. The copy
 in `search_run` and the Core call that fills it are not in `commons` yet, see
-[HANDOVER.md](../HANDOVER.md).
+[HANDOVER.md](../../HANDOVER.md).
 
 ## Terms
 
@@ -212,7 +214,7 @@ data points to it.
 
 Search returns an item only to someone who may read it, by the decision table
 in `commons` `docs/api.md`, flow 3. The functions are in
-`src/migrations/20261222180400_search_access.sql`.
+`src/search/migrations/20261222180400_search_access.sql`.
 
 - Only the current revision of a Run is searched.
 - A `draft`, `submitted` or `suspended` Run is found only by holders of
