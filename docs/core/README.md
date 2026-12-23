@@ -32,6 +32,7 @@ In [src/core/](../../src/core/):
 | `migrations/20261223150100_app_user_guardian_email` | Where to tell the guardian of a minor |
 | `migrations/20261223150200_notice_forum` | Notices of kind `forum`, with `ref` and `idempotency_key` |
 | `migrations/20261223150300_audit_actions` | Six more audit actions |
+| `migrations/20261223190000_access_check` | The permission check, `access_check()`, with its helpers, and the role `commons_worker`. From `rbac` |
 | `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
 | `schema.sql` | Dump of the whole database |
 
@@ -40,14 +41,19 @@ a checksum of each file it applies, and stops if the file has changed.
 
 ## Where Core differs from the other services
 
-- Its role is `commons_app`, not `core_app`. The `rbac` and `api` repositories and
-  the infrastructure code use that name.
+- Its roles are `commons_app` and `commons_worker`, not `core_app` and `core_worker`.
+  The `rbac` repository and the infrastructure code use both names, and the `api`
+  repository uses `commons_app`. `commons_worker` is for the background jobs.
+  It can call the permission functions, and has no rights on tables yet.
 - Only `app_user`, `course` and `run` have `meta`. Adding it is pending in the `commons` handover.
 - Its checks need no pgvector.
 - The database needs UTF-8 and a locale other than `C`. In `C`, a display name in
   Hindi has no letters, and is refused.
 
 ## Set up and check
+
+Make a database with the migrations, not from `schema.sql`. The dump has no rights
+in it, so in a database made from it anyone can call the permission functions.
 
 ```sh
 export DATABASE_URL="postgres://USER:PASSWORD@localhost:5432/core_dev?sslmode=disable"

@@ -96,7 +96,7 @@ The same as in `commons`. Where Core's older tables differ, see
 
 ## Roles
 
-- Core keeps the role `commons_app`, see [core/README.md](core/README.md).
+- Core keeps the roles `commons_app` and `commons_worker`, see [core/README.md](core/README.md).
 - `<service>_app` is for the API of the service, and `<service>_worker` for its
   worker. Each gets only what it needs.
 - Both are `NOLOGIN` groups. Login users come from the infrastructure code.

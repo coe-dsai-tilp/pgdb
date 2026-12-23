@@ -48,7 +48,7 @@ what a caller may see is still open there, so rules 3 and 5 are _(assumed)_.
 3. **Permissions stay in Core.** The service asks Core on each request, passes
    the answer to its database for one transaction, and never stores it.
 4. **Each service has its own roles,** `<service>_app` and `<service>_worker`.
-   Core's is `commons_app`.
+   Core's are `commons_app` and `commons_worker`.
    Nobody else is given rights on its tables, so no service can read the tables of
    another, even on one server.
 5. **When Core is down, nobody's permissions can be checked.** So a service shows

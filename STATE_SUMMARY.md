@@ -20,7 +20,7 @@ its own. This is not released yet. How far apart the databases are hosted is ope
 | Area | Where | State |
 |------|-------|-------|
 | Architecture | `docs/architecture.md` | How the services are kept apart, what they get from Core, hosting |
-| Core | `src/core/`, `docs/core/` | 17 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
+| Core | `src/core/`, `docs/core/` | 18 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
 | Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
 | Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
 | Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
@@ -54,14 +54,24 @@ Run on 2026-12-23:
 - Faults put in on purpose: 14 that the checks used to miss, on rights, start times
   and Run statuses, are now caught.
 
-- Core, on 18.7 and 16.16, as an owner that is not a superuser:
+- Core without its newest migration, on 18.7 and 16.16, as an owner that is not a superuser:
   `OK: 17 migrations`. The 41 checks of the `rbac`
   repository pass on it.
-- By hand, on both versions: the four newest migrations on a database with rows, and
+- By hand, on both versions: the four migrations `20261223150000` to
+  `20261223150300` on a database with rows, and
   back again, which gives the earlier schema. The demo data of the API loads.
 - By hand, on both versions: the API's migration tool applies them, and all tests of
   the API (`final-api` at `30a4759`) pass, the same as on its own setup. This was with
   its `access_check()` in a file of its own.
+
+- Core with `access_check()`, on 18.0 only: `OK: 18 migrations`. Its checks compare
+  who may act on three Runs with a table written by hand, as `commons_app` and as
+  `commons_worker`. Fourteen faults put in on purpose are caught. One is leaving
+  `pg_temp` out of the `search_path`: a caller with temporary tables named like the
+  real ones then gets every permission.
+- By hand, on 18.0: the 41 checks of `rbac` (`fix/rbac-checks-on-real-core`) pass on
+  this Core, in a copy without its own `access_check` file. With that file it stops,
+  because the functions exist already. The API was not tested on it.
 
 What the search checks cover:
 
