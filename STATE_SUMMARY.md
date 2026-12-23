@@ -7,7 +7,7 @@ As of 2026-12-23. Written so a new reader can pick up cold. Read
 
 The databases of the services of the platform, one folder per service. Core, with
 users, courses, Runs, roles and permissions, came here from `commons` on 2026-12-23
-_(assumed, see HANDOVER)_. Content search is the other service here. The forum's
+(see HANDOVER). Content search is the other service here. The forum's
 database is a draft in `commons`.
 
 v0.1.0 put the search tables in Core's database. Since 2026-12-22 search has a

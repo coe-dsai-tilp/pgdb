@@ -29,7 +29,7 @@ flowchart LR
     fapi -- "what may this caller do?" --> capi
 ```
 
-Core's database came here from `commons` on 2026-12-23 _(assumed)_, see
+Core's database came here from `commons` on 2026-12-23, see
 [core/](core/README.md). It is still a database of its own.
 
 The databases exist, and the Core API is being built in

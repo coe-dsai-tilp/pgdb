@@ -26,8 +26,8 @@ the folder of the service, for example `docs/search/`.
 ## Moving Core here
 
 Core's migrations are in `src/core/`, copied from `commons` at `71a7eb0`, with three
-new ones on top. That Core's database moves here is _(assumed)_ until the
-instructor confirms it. Until all of this is done there are two copies.
+new ones on top. Decided 2026-12-23: migrations have one source of truth, this
+repository. Until all of this is done there are two copies.
 
 1. **The API** reads `../commons/src/migrations`. Its `MIGRATIONS_DIRS` has to name
    `src/core/migrations` of this repository instead. Replace the old folder, do not
