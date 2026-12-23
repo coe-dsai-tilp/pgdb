@@ -25,18 +25,21 @@ the folder of the service, for example `docs/search/`.
 
 ## Moving Core here
 
-Core's migrations are in `src/core/`, copied from `commons` at `71a7eb0`, with three
-new ones on top. Decided 2026-12-23: migrations have one source of truth, this
+Core's migrations are in `src/core/`, copied from `commons` at `71a7eb0`, with new
+ones on top. Decided 2026-12-23: migrations have one source of truth, this
 repository. Until all of this is done there are two copies.
 
 1. **The API** reads `../commons/src/migrations`. Its `MIGRATIONS_DIRS` has to name
    `src/core/migrations` of this repository instead. Replace the old folder, do not
    add to it: the tool refuses the same version in two folders.
-2. **The API's five temporary migrations** (`db/migrations`) are to be made again
-   here, from their purpose and the documents of `commons`, and removed there. Until
-   then, order matters: if `20261221000400` runs after ours, it removes the Job kind
-   `guardian.notify` again (tried). Its `access_check()` also differs from the one of
-   the `rbac` repository, so one has to be chosen.
+2. **The API's five temporary migrations** (`db/migrations`) are made again here, as
+   `20261223150000` to `20261223150300`, except `access_check()`. The API's version
+   differs from the one of the `rbac` repository, so one has to be chosen. Until
+   then the API keeps its own, alone in a new file. It removes the five files when it
+   switches: with both, `up` stops, because `display_name` exists already (tried). A
+   database that has the five must be made again.
+   Not taken over: the audit object types `job` and `notice`, which the API no longer
+   writes and `docs/api.md` does not list.
 3. **`rbac`** tests against a checkout of `commons` (`CORE_SRC`). Its checks pass on
    the new schema.
 4. **The infrastructure** builds an image with `src/migrations/` and
@@ -44,6 +47,9 @@ repository. Until all of this is done there are two copies.
 5. **`commons`** still has its copy. What happens to it is for the instructor to
    decide, once nothing uses it. Its `docs/api.md`, `docs/data-model.md` and
    `src/API/api.json` need `last_auth_time`, the Job kinds and the three settings.
+   They also need the audit actions `org.create`, `revision.build`, `qb.build` and
+   `notice.create`, and `notice.ref` and `notice.idempotency_key`. The data model has
+   `notice.link`, which is not made here, because nothing uses it yet.
 
 Also pending: a constraint that an erased User has no `last_auth_time`, once the
 code that erases a User clears it.
@@ -103,7 +109,8 @@ Each of these belongs in `commons`, not here.
 4. Whether old revisions should stay searchable for their learners.
 5. How far apart the databases are hosted (issue 4). See `docs/architecture.md`,
    "Hosting". Decide before real data goes in.
-6. Whether the forum's database work moves here from `commons`.
+6. The design of the forum's database, before its migrations come here from
+   `commons`.
 7. Whether Core also tells search about changes, with the regular check as a
    backup.
 

@@ -20,7 +20,7 @@ its own. This is not released yet. How far apart the databases are hosted is ope
 | Area | Where | State |
 |------|-------|-------|
 | Architecture | `docs/architecture.md` | How the services are kept apart, what they get from Core, hosting |
-| Core | `src/core/`, `docs/core/` | 13 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
+| Core | `src/core/`, `docs/core/` | 17 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
 | Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
 | Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
 | Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
@@ -55,8 +55,13 @@ Run on 2026-12-23:
   and Run statuses, are now caught.
 
 - Core, on 18.7 and 16.16, as an owner that is not a superuser:
-  `OK: 13 migrations`. The 41 checks of the `rbac`
-  repository pass on it, before and after the three new migrations.
+  `OK: 17 migrations`. The 41 checks of the `rbac`
+  repository pass on it.
+- By hand, on both versions: the four newest migrations on a database with rows, and
+  back again, which gives the earlier schema. The demo data of the API loads.
+- By hand, on both versions: the API's migration tool applies them, and all tests of
+  the API (`final-api` at `30a4759`) pass, the same as on its own setup. This was with
+  its `access_check()` in a file of its own.
 
 What the search checks cover:
 

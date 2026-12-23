@@ -64,10 +64,31 @@ SET LOCAL commons.identity_override = 'off';
 
 -- Erasure scrubs, keeps oidc_subject, and the row stays.
 SELECT pg_temp.refused($q$UPDATE app_user SET status = 'erased' WHERE oidc_subject = 'late'$q$);
+UPDATE app_user SET guardian_email = 'g@example.org' WHERE oidc_subject = 'late';
+SELECT pg_temp.refused($q$UPDATE app_user SET status = 'erased', legal_name = NULL,
+  date_of_birth = NULL, apaar_abc_id = NULL, email = NULL, meta = '{}',
+  guardian_email = NULL WHERE oidc_subject = 'late'$q$);
+SELECT pg_temp.refused($q$UPDATE app_user SET status = 'erased', legal_name = NULL,
+  date_of_birth = NULL, apaar_abc_id = NULL, email = NULL, meta = '{}',
+  display_name = 'erased user' WHERE oidc_subject = 'late'$q$);
 UPDATE app_user SET status = 'erased', legal_name = NULL, date_of_birth = NULL,
-  apaar_abc_id = NULL, email = NULL, meta = '{}' WHERE oidc_subject = 'late';
+  apaar_abc_id = NULL, email = NULL, meta = '{}', guardian_email = NULL,
+  display_name = 'erased user' WHERE oidc_subject = 'late';
 SELECT pg_temp.refused($q$DELETE FROM app_user WHERE oidc_subject = 'late'$q$);
 SELECT pg_temp.refused($q$UPDATE app_user SET email = NULL WHERE oidc_subject = 'open'$q$);
+
+-- The display name: 1 to 64 characters with a letter, in any script. A writer
+-- that does not know the column gets a name.
+DO $$ BEGIN
+  ASSERT (SELECT display_name = 'Curious Koel' FROM app_user WHERE oidc_subject = 'open'), 'no default name';
+END $$;
+UPDATE app_user SET display_name = 'Alpha123' WHERE oidc_subject = 'open';
+UPDATE app_user SET display_name = U&'\0906\0936\093E' WHERE oidc_subject = 'open';
+UPDATE app_user SET display_name = repeat('a', 64) WHERE oidc_subject = 'open';
+SELECT pg_temp.refused($q$UPDATE app_user SET display_name = repeat('a', 65) WHERE oidc_subject = 'open'$q$);
+SELECT pg_temp.refused($q$UPDATE app_user SET display_name = '123' WHERE oidc_subject = 'open'$q$);
+SELECT pg_temp.refused($q$UPDATE app_user SET display_name = '' WHERE oidc_subject = 'open'$q$);
+SELECT pg_temp.refused($q$UPDATE app_user SET display_name = NULL WHERE oidc_subject = 'open'$q$);
 
 -- A sign-in is not an edit: it leaves updated_at, and so the ETag, alone. Any
 -- other change moves it, also together with a sign-in.
@@ -88,6 +109,20 @@ UPDATE app_user SET meta = '{"a": 1}' WHERE oidc_subject = 'edit';
 DO $$ BEGIN
   ASSERT (SELECT updated_at = now() FROM app_user WHERE oidc_subject = 'edit'), 'an edit was missed';
 END $$;
+
+-- Only a Notice of kind forum has a ref, and a retry of the forum adds nothing.
+INSERT INTO notice (user_id, kind, text)
+  SELECT id, unnest('{consent,run,account,incident}'::text[]), 't' FROM app_user WHERE oidc_subject = 'open';
+INSERT INTO notice (user_id, kind, text, ref, idempotency_key)
+  SELECT id, 'forum', 't', 'RPT-1', '00000000-0000-0000-0000-0000000000f1' FROM app_user WHERE oidc_subject = 'open';
+SELECT pg_temp.refused($q$INSERT INTO notice (user_id, kind, text, ref, idempotency_key)
+  SELECT id, 'forum', 't', 'RPT-1', '00000000-0000-0000-0000-0000000000f1' FROM app_user WHERE oidc_subject = 'open'$q$);
+SELECT pg_temp.refused($q$INSERT INTO notice (user_id, kind, text)
+  SELECT id, 'forum', 't' FROM app_user WHERE oidc_subject = 'open'$q$);
+SELECT pg_temp.refused($q$INSERT INTO notice (user_id, kind, text, ref)
+  SELECT id, 'run', 't', 'RPT-1' FROM app_user WHERE oidc_subject = 'open'$q$);
+SELECT pg_temp.refused($q$INSERT INTO notice (user_id, kind, text, ref)
+  SELECT id, 'other', 't', 'RPT-1' FROM app_user WHERE oidc_subject = 'open'$q$);
 
 -- Consent is append-only.
 INSERT INTO consent (user_id, notice_version, notice_sha256, purpose, action, source)

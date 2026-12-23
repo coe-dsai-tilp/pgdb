@@ -28,6 +28,10 @@ In [src/core/](../../src/core/):
 | `migrations/20261223120000_app_user_last_auth_time` | The last sign-in of a User, for the `user.login` event (API audit, M16) |
 | `migrations/20261223120100_job_kind_guardian_notify` | The Job kinds `guardian.notify` (M18) and `notice.fanout` |
 | `migrations/20261223120200_seed_paging_settings` | Three paging limits as platform settings (M22) |
+| `migrations/20261223150000_app_user_display_name` | The name shown to others. It has a default, so that writers that do not know the column keep working _(assumed)_ |
+| `migrations/20261223150100_app_user_guardian_email` | Where to tell the guardian of a minor |
+| `migrations/20261223150200_notice_forum` | Notices of kind `forum`, with `ref` and `idempotency_key` |
+| `migrations/20261223150300_audit_actions` | Six more audit actions |
 | `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
 | `schema.sql` | Dump of the whole database |
 
@@ -40,6 +44,8 @@ a checksum of each file it applies, and stops if the file has changed.
   the infrastructure code use that name.
 - Only `app_user`, `course` and `run` have `meta`. Adding it is pending in the `commons` handover.
 - Its checks need no pgvector.
+- The database needs UTF-8 and a locale other than `C`. In `C`, a display name in
+  Hindi has no letters, and is refused.
 
 ## Set up and check
 
