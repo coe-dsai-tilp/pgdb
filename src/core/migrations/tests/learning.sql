@@ -84,6 +84,11 @@ BEGIN
   IF (SELECT count(*) FROM platform_setting WHERE updated_by IS NULL) < 10 THEN
     RAISE EXCEPTION 'settings not seeded';
   END IF;
+  IF (SELECT count(*) FROM platform_setting WHERE (key, value) IN (
+        ('page_size_default', '20'), ('unbounded_page_size_max', '10000'),
+        ('cursor_expiry', '"PT24H"'))) <> 3 THEN
+    RAISE EXCEPTION 'paging settings not seeded';
+  END IF;
 END $$;
 
 -- Audit partitions, and the cleanup job as the application role.

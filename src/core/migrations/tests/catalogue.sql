@@ -73,6 +73,10 @@ VALUES ('revision.build', '00000000-0000-0000-0000-0000000000c5', '00000000-0000
 SELECT pg_temp.refused($q$INSERT INTO job (kind, upload_id)
   VALUES ('revision.build', '00000000-0000-0000-0000-0000000000c6')$q$);
 SELECT pg_temp.refused($q$INSERT INTO job (kind) VALUES ('unknown.kind')$q$);
+-- Every kind of docs/api.md section 3 is accepted.
+INSERT INTO job (kind) SELECT unnest('{revision.build,qb.build,run.purge,run.rebuild_public,
+  repo.create,repo.sync_access,run.status_move,certificate.issue,user.erasure,
+  system.identity_lock,notice.fanout,guardian.notify}'::text[]);
 SELECT pg_temp.refused($q$UPDATE job SET status = 'succeeded'$q$);
 
 -- Retention deletes the upload and keeps the job.

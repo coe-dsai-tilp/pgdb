@@ -1,7 +1,7 @@
 \restrict dbmate
 
--- Dumped from database version 18.6
--- Dumped by pg_dump version 18.6
+-- Dumped from database version 18.7
+-- Dumped by pg_dump version 18.7
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -272,6 +272,7 @@ CREATE TABLE public.app_user (
     meta jsonb DEFAULT '{}'::jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_auth_time timestamp with time zone,
     CONSTRAINT app_user_email_present CHECK (((status = 'erased'::text) OR (email IS NOT NULL))),
     CONSTRAINT app_user_erased_scrubbed CHECK (((status <> 'erased'::text) OR ((legal_name IS NULL) AND (date_of_birth IS NULL) AND (is_minor IS NULL) AND (apaar_abc_id IS NULL) AND (email IS NULL) AND (meta = '{}'::jsonb)))),
     CONSTRAINT app_user_meta_check CHECK ((jsonb_typeof(meta) = 'object'::text)),
@@ -766,7 +767,7 @@ CREATE TABLE public.job (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT job_attempts_check CHECK ((attempts >= 0)),
     CONSTRAINT job_finished_matches_status CHECK (((status = ANY (ARRAY['succeeded'::text, 'failed'::text])) = (finished_at IS NOT NULL))),
-    CONSTRAINT job_kind_check CHECK ((kind = ANY (ARRAY['revision.build'::text, 'qb.build'::text, 'run.purge'::text, 'run.rebuild_public'::text, 'repo.create'::text, 'repo.sync_access'::text, 'run.status_move'::text, 'certificate.issue'::text, 'user.erasure'::text, 'system.identity_lock'::text]))),
+    CONSTRAINT job_kind_check CHECK ((kind = ANY (ARRAY['revision.build'::text, 'qb.build'::text, 'run.purge'::text, 'run.rebuild_public'::text, 'repo.create'::text, 'repo.sync_access'::text, 'run.status_move'::text, 'certificate.issue'::text, 'user.erasure'::text, 'system.identity_lock'::text, 'notice.fanout'::text, 'guardian.notify'::text]))),
     CONSTRAINT job_params_check CHECK ((jsonb_typeof(params) = 'object'::text)),
     CONSTRAINT job_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'processing'::text, 'succeeded'::text, 'failed'::text]))),
     CONSTRAINT job_warnings_check CHECK ((jsonb_typeof(warnings) = 'array'::text))
@@ -2847,7 +2848,7 @@ CREATE TRIGGER app_user_25_apaar_lock BEFORE INSERT OR UPDATE ON public.app_user
 -- Name: app_user app_user_30_updated_at; Type: TRIGGER; Schema: public; Owner: -
 --
 
-CREATE TRIGGER app_user_30_updated_at BEFORE UPDATE ON public.app_user FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+CREATE TRIGGER app_user_30_updated_at BEFORE UPDATE ON public.app_user FOR EACH ROW WHEN (((NOT (old.last_auth_time IS DISTINCT FROM new.last_auth_time)) OR ((to_jsonb(old.*) - 'last_auth_time'::text) IS DISTINCT FROM (to_jsonb(new.*) - 'last_auth_time'::text)))) EXECUTE FUNCTION public.set_updated_at();
 
 
 --
@@ -3331,4 +3332,7 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261211000400'),
     ('20261211000500'),
     ('20261211000600'),
-    ('20261211000700');
+    ('20261211000700'),
+    ('20261223120000'),
+    ('20261223120100'),
+    ('20261223120200');

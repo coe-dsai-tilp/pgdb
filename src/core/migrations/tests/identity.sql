@@ -69,6 +69,26 @@ UPDATE app_user SET status = 'erased', legal_name = NULL, date_of_birth = NULL,
 SELECT pg_temp.refused($q$DELETE FROM app_user WHERE oidc_subject = 'late'$q$);
 SELECT pg_temp.refused($q$UPDATE app_user SET email = NULL WHERE oidc_subject = 'open'$q$);
 
+-- A sign-in is not an edit: it leaves updated_at, and so the ETag, alone. Any
+-- other change moves it, also together with a sign-in.
+INSERT INTO app_user (oidc_subject, email, onboarding_ends_at, updated_at)
+  VALUES ('signin', 's@example.org', now() + interval '7 days', '2026-01-01');
+UPDATE app_user SET last_auth_time = '2026-02-01' WHERE oidc_subject = 'signin';
+DO $$ BEGIN
+  ASSERT (SELECT updated_at = '2026-01-01' AND last_auth_time = '2026-02-01'
+            FROM app_user WHERE oidc_subject = 'signin'), 'a sign-in moved updated_at';
+END $$;
+UPDATE app_user SET last_auth_time = '2026-03-01', email = 't@example.org' WHERE oidc_subject = 'signin';
+DO $$ BEGIN
+  ASSERT (SELECT updated_at = now() FROM app_user WHERE oidc_subject = 'signin'), 'an edit with a sign-in was missed';
+END $$;
+INSERT INTO app_user (oidc_subject, email, onboarding_ends_at, updated_at)
+  VALUES ('edit', 'u@example.org', now() + interval '7 days', '2026-01-01');
+UPDATE app_user SET meta = '{"a": 1}' WHERE oidc_subject = 'edit';
+DO $$ BEGIN
+  ASSERT (SELECT updated_at = now() FROM app_user WHERE oidc_subject = 'edit'), 'an edit was missed';
+END $$;
+
 -- Consent is append-only.
 INSERT INTO consent (user_id, notice_version, notice_sha256, purpose, action, source)
 VALUES ('00000000-0000-0000-0000-000000000001', 'https://example.org/n', repeat('a', 64),
