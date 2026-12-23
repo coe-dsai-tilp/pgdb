@@ -1,0 +1,3334 @@
+\restrict dbmate
+
+-- Dumped from database version 18.6
+-- Dumped by pg_dump version 18.6
+
+SET statement_timeout = 0;
+SET lock_timeout = 0;
+SET idle_in_transaction_session_timeout = 0;
+SET transaction_timeout = 0;
+SET client_encoding = 'UTF8';
+SET standard_conforming_strings = on;
+SELECT pg_catalog.set_config('search_path', '', false);
+SET check_function_bodies = false;
+SET xmloption = content;
+SET client_min_messages = warning;
+SET row_security = off;
+
+--
+-- Name: app_user_apaar_lock(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.app_user_apaar_lock() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  prior_id    text;
+  prior_locks timestamptz;
+BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    prior_id := OLD.apaar_abc_id;
+    prior_locks := OLD.apaar_locks_at;
+  END IF;
+
+  IF NEW.status = 'erased' THEN
+    NEW.apaar_locks_at := NULL;
+    RETURN NEW;
+  END IF;
+
+  IF NEW.apaar_abc_id IS DISTINCT FROM prior_id
+     AND prior_locks <= now()
+     AND current_setting('commons.identity_override', true) IS DISTINCT FROM 'on' THEN
+    RAISE EXCEPTION 'identity-locked' USING ERRCODE = '23514';
+  END IF;
+
+  NEW.apaar_locks_at := prior_locks;
+  IF prior_locks IS NULL AND NEW.apaar_abc_id IS NOT NULL THEN
+    NEW.apaar_locks_at := now() + coalesce(
+      (SELECT (value #>> '{}')::interval FROM platform_setting WHERE key = 'onboarding_window'),
+      interval 'P7D');
+  END IF;
+  RETURN NEW;
+END $$;
+
+
+--
+-- Name: app_user_derive_is_minor(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.app_user_derive_is_minor() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  NEW.is_minor := NEW.date_of_birth
+    > ((now() AT TIME ZONE 'Asia/Kolkata')::date - interval '18 years')::date;
+  RETURN NEW;
+END $$;
+
+
+--
+-- Name: app_user_identity_lock(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.app_user_identity_lock() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  locked boolean;
+BEGIN
+  IF current_setting('commons.identity_override', true) = 'on'
+     OR NEW.status = 'erased' THEN
+    RETURN NEW;
+  END IF;
+
+  IF OLD.identity_locked_at IS NOT NULL
+     AND NEW.identity_locked_at IS DISTINCT FROM OLD.identity_locked_at THEN
+    RAISE EXCEPTION 'identity-locked' USING ERRCODE = '23514';
+  END IF;
+
+  locked := OLD.identity_locked_at IS NOT NULL OR now() >= OLD.onboarding_ends_at;
+
+  IF locked AND NEW.onboarding_ends_at IS DISTINCT FROM OLD.onboarding_ends_at THEN
+    RAISE EXCEPTION 'identity-locked' USING ERRCODE = '23514';
+  END IF;
+
+  -- A User who has not finished on-boarding may still fill empty fields.
+  IF locked AND (
+       (NEW.legal_name IS DISTINCT FROM OLD.legal_name
+        AND (OLD.onboarding_finished_at IS NOT NULL OR OLD.legal_name IS NOT NULL))
+       OR
+       (NEW.date_of_birth IS DISTINCT FROM OLD.date_of_birth
+        AND (OLD.onboarding_finished_at IS NOT NULL OR OLD.date_of_birth IS NOT NULL))
+     ) THEN
+    RAISE EXCEPTION 'identity-locked' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END $$;
+
+
+--
+-- Name: audit_event_ensure_partitions(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.audit_event_ensure_partitions(months_ahead integer DEFAULT 12) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public'
+    SET "TimeZone" TO 'Asia/Kolkata'
+    AS $$
+DECLARE
+  month timestamptz;
+  part  text;
+BEGIN
+  FOR i IN 0 .. months_ahead LOOP
+    month := date_trunc('month', now()) + make_interval(months => i);
+    part := 'audit_event_' || to_char(month, 'YYYY_MM');
+    IF to_regclass('public.' || part) IS NULL THEN
+      EXECUTE format('CREATE TABLE public.%I PARTITION OF public.audit_event FOR VALUES FROM (%L) TO (%L)',
+                     part, month, month + interval '1 month');
+      EXECUTE format('REVOKE UPDATE, DELETE ON public.%I FROM commons_app', part);
+    END IF;
+  END LOOP;
+END $$;
+
+
+--
+-- Name: cleanup_expired(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.cleanup_expired() RETURNS void
+    LANGUAGE sql
+    AS $$
+  DELETE FROM idempotency_key WHERE expires_at < now();
+  DELETE FROM job WHERE status IN ('succeeded', 'failed') AND finished_at < now() - interval '30 days';
+  DELETE FROM upload u WHERE u.created_at < now() - interval '30 days'
+    AND NOT EXISTS (SELECT 1 FROM job j WHERE j.upload_id = u.id AND j.status IN ('queued', 'processing'));
+$$;
+
+
+--
+-- Name: forbid_change(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.forbid_change() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  RAISE EXCEPTION '% is append-only', TG_TABLE_NAME USING ERRCODE = '23514';
+END $$;
+
+
+--
+-- Name: item_use_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.item_use_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  revs jsonb;
+BEGIN
+  SELECT r.revisions INTO revs
+  FROM run r JOIN enrolment e ON e.run_id = r.id
+  WHERE e.id = NEW.enrolment_id
+  FOR SHARE OF r;
+
+  IF NOT coalesce((revs -> -1 -> 'item_ids') ? NEW.item_id, false) THEN
+    RAISE EXCEPTION 'item id not in the latest revision' USING ERRCODE = '23514';
+  END IF;
+  -- Nested, because progress has no rev_no.
+  IF TG_TABLE_NAME = 'attempt' THEN
+    IF NOT EXISTS (
+      SELECT 1 FROM jsonb_array_elements(revs) AS x
+      WHERE x -> 'rev_no' = to_jsonb(NEW.rev_no) AND (x -> 'item_ids') ? NEW.item_id
+    ) THEN
+      RAISE EXCEPTION 'item id not in revision rev_no' USING ERRCODE = '23514';
+    END IF;
+  END IF;
+  RETURN NEW;
+END $$;
+
+
+--
+-- Name: run_revisions_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.run_revisions_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+  old_len int := jsonb_array_length(OLD.revisions);
+  new_len int;
+  entry   jsonb;
+  missing text;
+BEGIN
+  IF jsonb_typeof(NEW.revisions) IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION 'run.revisions must be an array' USING ERRCODE = '23514';
+  END IF;
+  new_len := jsonb_array_length(NEW.revisions);
+  IF new_len < old_len OR EXISTS (
+    SELECT 1 FROM generate_series(0, old_len - 1) AS i
+    WHERE NEW.revisions -> i IS DISTINCT FROM OLD.revisions -> i
+  ) THEN
+    RAISE EXCEPTION 'run.revisions is append-only' USING ERRCODE = '23514';
+  END IF;
+
+  FOR i IN old_len .. new_len - 1 LOOP
+    entry := NEW.revisions -> i;
+    IF jsonb_typeof(entry -> 'item_ids') IS DISTINCT FROM 'array' THEN
+      RAISE EXCEPTION 'a revision needs an item_ids array' USING ERRCODE = '23514';
+    END IF;
+    SELECT string_agg(used.item_id, ',' ORDER BY used.item_id) INTO missing
+    FROM (
+      SELECT a.item_id FROM attempt a
+        JOIN enrolment e ON e.id = a.enrolment_id WHERE e.run_id = NEW.id
+      UNION
+      SELECT p.item_id FROM progress p
+        JOIN enrolment e ON e.id = p.enrolment_id WHERE e.run_id = NEW.id
+    ) AS used
+    WHERE NOT (entry -> 'item_ids') ? used.item_id;
+    IF missing IS NOT NULL THEN
+      -- DETAIL carries the ids for the item-ids-in-use problem.
+      RAISE EXCEPTION 'item ids in use' USING ERRCODE = '23514', DETAIL = missing;
+    END IF;
+  END LOOP;
+  RETURN NEW;
+END $$;
+
+
+--
+-- Name: set_updated_at(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.set_updated_at() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  NEW.updated_at := now();
+  RETURN NEW;
+END $$;
+
+
+SET default_tablespace = '';
+
+SET default_table_access_method = heap;
+
+--
+-- Name: app_user; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.app_user (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    oidc_subject text NOT NULL,
+    legal_name text,
+    date_of_birth date,
+    is_minor boolean,
+    apaar_abc_id text,
+    apaar_locks_at timestamp with time zone,
+    identity_locked_at timestamp with time zone,
+    onboarding_ends_at timestamp with time zone NOT NULL,
+    onboarding_finished_at timestamp with time zone,
+    email text,
+    status text DEFAULT 'active'::text NOT NULL,
+    meta jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT app_user_email_present CHECK (((status = 'erased'::text) OR (email IS NOT NULL))),
+    CONSTRAINT app_user_erased_scrubbed CHECK (((status <> 'erased'::text) OR ((legal_name IS NULL) AND (date_of_birth IS NULL) AND (is_minor IS NULL) AND (apaar_abc_id IS NULL) AND (email IS NULL) AND (meta = '{}'::jsonb)))),
+    CONSTRAINT app_user_meta_check CHECK ((jsonb_typeof(meta) = 'object'::text)),
+    CONSTRAINT app_user_status_check CHECK ((status = ANY (ARRAY['active'::text, 'suspended'::text, 'erasure_pending'::text, 'erased'::text])))
+);
+
+
+--
+-- Name: attempt; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.attempt (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    enrolment_id uuid NOT NULL,
+    item_id text NOT NULL,
+    rev_no integer NOT NULL,
+    generated jsonb,
+    submitted_at timestamp with time zone,
+    answers jsonb,
+    score numeric,
+    graded_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT attempt_rev_no_check CHECK ((rev_no >= 1))
+);
+
+
+--
+-- Name: audit_event; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() NOT NULL,
+    actor_user_id uuid,
+    action text NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+)
+PARTITION BY RANGE (occurred_at);
+
+
+--
+-- Name: audit_event_2026_12; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_2026_12 (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: audit_event_2027_01; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_2027_01 (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: audit_event_2027_02; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_2027_02 (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: audit_event_2027_03; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_2027_03 (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: audit_event_2027_04; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_2027_04 (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: audit_event_2027_05; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_2027_05 (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: audit_event_2027_06; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_2027_06 (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: audit_event_2027_07; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_2027_07 (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: audit_event_2027_08; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_2027_08 (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: audit_event_2027_09; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_2027_09 (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: audit_event_2027_10; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_2027_10 (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: audit_event_2027_11; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_2027_11 (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: audit_event_2027_12; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_2027_12 (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: audit_event_default; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.audit_event_default (
+    id uuid DEFAULT gen_random_uuid() CONSTRAINT audit_event_id_not_null NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_occurred_at_not_null NOT NULL,
+    actor_user_id uuid,
+    action text CONSTRAINT audit_event_action_not_null NOT NULL,
+    object_type text,
+    object_id uuid,
+    client_ip inet,
+    request_id text,
+    detail jsonb DEFAULT '{}'::jsonb CONSTRAINT audit_event_detail_not_null NOT NULL,
+    org_id uuid,
+    run_id uuid,
+    created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text]))),
+    CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
+    CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
+);
+
+
+--
+-- Name: certificate; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.certificate (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    enrolment_id uuid NOT NULL,
+    issued_at timestamp with time zone DEFAULT now() NOT NULL,
+    serial text NOT NULL,
+    signature text NOT NULL,
+    storage_key text NOT NULL,
+    status text DEFAULT 'valid'::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT certificate_status_check CHECK ((status = ANY (ARRAY['valid'::text, 'revoked'::text])))
+);
+
+
+--
+-- Name: consent; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.consent (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    user_id uuid NOT NULL,
+    notice_version text NOT NULL,
+    notice_sha256 text NOT NULL,
+    purpose text NOT NULL,
+    action text NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    source text NOT NULL,
+    given_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT consent_action_check CHECK ((action = ANY (ARRAY['grant'::text, 'withdraw'::text]))),
+    CONSTRAINT consent_notice_sha256_check CHECK ((notice_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT consent_purpose_check CHECK ((purpose = ANY (ARRAY['platform_use'::text, 'marketing'::text]))),
+    CONSTRAINT consent_source_check CHECK ((source = ANY (ARRAY['web'::text, 'app'::text, 'api'::text, 'guardian'::text, 'import'::text])))
+);
+
+
+--
+-- Name: course; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.course (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    org_id uuid NOT NULL,
+    code text NOT NULL,
+    slug text NOT NULL,
+    title text NOT NULL,
+    summary text DEFAULT ''::text NOT NULL,
+    meta jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT course_code_check CHECK ((code ~ '^[0-9a-f]{3}$'::text)),
+    CONSTRAINT course_meta_check CHECK ((jsonb_typeof(meta) = 'object'::text)),
+    CONSTRAINT course_slug_check CHECK (((slug ~ '^[a-z][a-z0-9]*(-[a-z0-9]+)*$'::text) AND ((length(slug) >= 3) AND (length(slug) <= 40))))
+);
+
+
+--
+-- Name: enrolment; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.enrolment (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    user_id uuid NOT NULL,
+    run_id uuid NOT NULL,
+    joined_rev integer,
+    status text DEFAULT 'enrolled'::text NOT NULL,
+    enrolled_at timestamp with time zone DEFAULT now() NOT NULL,
+    source text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT enrolment_joined_rev_check CHECK ((joined_rev >= 1)),
+    CONSTRAINT enrolment_source_check CHECK ((source = ANY (ARRAY['self'::text, 'hei'::text, 'admin'::text]))),
+    CONSTRAINT enrolment_status_check CHECK ((status = ANY (ARRAY['enrolled'::text, 'completed'::text, 'withdrawn'::text, 'removed'::text])))
+);
+
+
+--
+-- Name: idempotency_key; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.idempotency_key (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    user_id uuid NOT NULL,
+    key uuid NOT NULL,
+    request_sha256 text NOT NULL,
+    response_status integer,
+    response_headers jsonb,
+    response_body jsonb,
+    expires_at timestamp with time zone DEFAULT (now() + '24:00:00'::interval) NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: job; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.job (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    kind text NOT NULL,
+    status text DEFAULT 'queued'::text NOT NULL,
+    created_by uuid,
+    run_id uuid,
+    course_id uuid,
+    upload_id uuid,
+    params jsonb DEFAULT '{}'::jsonb NOT NULL,
+    result jsonb,
+    problem jsonb,
+    warnings jsonb DEFAULT '[]'::jsonb NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT job_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT job_finished_matches_status CHECK (((status = ANY (ARRAY['succeeded'::text, 'failed'::text])) = (finished_at IS NOT NULL))),
+    CONSTRAINT job_kind_check CHECK ((kind = ANY (ARRAY['revision.build'::text, 'qb.build'::text, 'run.purge'::text, 'run.rebuild_public'::text, 'repo.create'::text, 'repo.sync_access'::text, 'run.status_move'::text, 'certificate.issue'::text, 'user.erasure'::text, 'system.identity_lock'::text]))),
+    CONSTRAINT job_params_check CHECK ((jsonb_typeof(params) = 'object'::text)),
+    CONSTRAINT job_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'processing'::text, 'succeeded'::text, 'failed'::text]))),
+    CONSTRAINT job_warnings_check CHECK ((jsonb_typeof(warnings) = 'array'::text))
+);
+
+
+--
+-- Name: notice; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.notice (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    user_id uuid NOT NULL,
+    kind text NOT NULL,
+    text text NOT NULL,
+    read_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT notice_kind_check CHECK ((kind = ANY (ARRAY['consent'::text, 'run'::text, 'account'::text, 'incident'::text])))
+);
+
+
+--
+-- Name: org; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.org (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    name text NOT NULL,
+    kind text NOT NULL,
+    external_ref text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT org_kind_check CHECK ((kind = ANY (ARRAY['hei'::text, 'partner'::text, 'platform'::text])))
+);
+
+
+--
+-- Name: platform_setting; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.platform_setting (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    key text NOT NULL,
+    value jsonb NOT NULL,
+    updated_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: progress; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.progress (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    enrolment_id uuid NOT NULL,
+    item_id text NOT NULL,
+    state text DEFAULT 'not_started'::text NOT NULL,
+    last_position integer,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT progress_last_position_check CHECK ((last_position >= 0)),
+    CONSTRAINT progress_state_check CHECK ((state = ANY (ARRAY['not_started'::text, 'in_progress'::text, 'done'::text])))
+);
+
+
+--
+-- Name: question_bank; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.question_bank (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    course_id uuid NOT NULL,
+    version_no integer NOT NULL,
+    note text,
+    sha256 text NOT NULL,
+    s3_key text NOT NULL,
+    created_by uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT question_bank_sha256_check CHECK ((sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT question_bank_version_no_check CHECK ((version_no >= 1))
+);
+
+
+--
+-- Name: question_bank_item; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.question_bank_item (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    question_bank_id uuid NOT NULL,
+    question_id text NOT NULL,
+    tags jsonb DEFAULT '[]'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT question_bank_item_tags_check CHECK (((jsonb_typeof(tags) = 'array'::text) AND (NOT jsonb_path_exists(tags, '$[*]?(@.type() != "string")'::jsonpath))))
+);
+
+
+--
+-- Name: role; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.role (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    name text NOT NULL,
+    permissions jsonb DEFAULT '[]'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT role_name_check CHECK ((name ~ '^[a-z][a-z0-9_]*$'::text)),
+    CONSTRAINT role_permissions_check CHECK ((jsonb_typeof(permissions) = 'array'::text))
+);
+
+
+--
+-- Name: role_grant; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.role_grant (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    user_id uuid NOT NULL,
+    role_id uuid NOT NULL,
+    scope_type text NOT NULL,
+    scope_id uuid,
+    granted_by uuid,
+    valid_from timestamp with time zone DEFAULT now() NOT NULL,
+    valid_to timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT role_grant_scope CHECK (((scope_type = 'platform'::text) = (scope_id IS NULL))),
+    CONSTRAINT role_grant_scope_type_check CHECK ((scope_type = ANY (ARRAY['course'::text, 'run'::text, 'org'::text, 'platform'::text]))),
+    CONSTRAINT role_grant_validity CHECK (((valid_to IS NULL) OR (valid_to >= valid_from)))
+);
+
+
+--
+-- Name: run; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.run (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    course_id uuid NOT NULL,
+    org_id uuid NOT NULL,
+    code text NOT NULL,
+    name text NOT NULL,
+    starts_at timestamp with time zone,
+    ends_at timestamp with time zone,
+    enrol_opens_at timestamp with time zone,
+    enrol_closes_at timestamp with time zone,
+    capacity integer,
+    certificate_rules jsonb,
+    meta jsonb DEFAULT '{}'::jsonb NOT NULL,
+    revisions jsonb DEFAULT '[]'::jsonb NOT NULL,
+    current_rev integer,
+    status text DEFAULT 'draft'::text NOT NULL,
+    access_mode text DEFAULT 'closed'::text NOT NULL,
+    access_audience text,
+    approved_by uuid,
+    approved_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT run_access_audience_check CHECK ((access_audience = ANY (ARRAY['all'::text, 'run_auditor'::text]))),
+    CONSTRAINT run_access_mode_check CHECK ((access_mode = ANY (ARRAY['open'::text, 'preview'::text, 'closed'::text]))),
+    CONSTRAINT run_approval_complete CHECK (((approved_by IS NULL) = (approved_at IS NULL))),
+    CONSTRAINT run_audience_matches_mode CHECK (((access_mode = 'closed'::text) = (access_audience IS NULL))),
+    CONSTRAINT run_capacity_check CHECK ((capacity > 0)),
+    CONSTRAINT run_code_check CHECK ((code ~ '^[0-9a-f]{3}$'::text)),
+    CONSTRAINT run_current_rev_exists CHECK (((current_rev >= 1) AND (current_rev <= jsonb_array_length(revisions)))),
+    CONSTRAINT run_ends_after_start CHECK ((ends_at > starts_at)),
+    CONSTRAINT run_enrol_closes_after_opens CHECK ((enrol_closes_at > enrol_opens_at)),
+    CONSTRAINT run_meta_check CHECK ((jsonb_typeof(meta) = 'object'::text)),
+    CONSTRAINT run_revisions_check CHECK ((jsonb_typeof(revisions) = 'array'::text)),
+    CONSTRAINT run_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'submitted'::text, 'scheduled'::text, 'enrolling'::text, 'running'::text, 'closed'::text, 'archived'::text, 'suspended'::text]))),
+    CONSTRAINT run_suspended_keeps_status CHECK (((status <> 'suspended'::text) OR (meta ? 'suspended_from'::text)))
+);
+
+
+--
+-- Name: schema_migrations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.schema_migrations (
+    version character varying NOT NULL
+);
+
+
+--
+-- Name: upload; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.upload (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    created_by uuid NOT NULL,
+    run_id uuid,
+    course_id uuid,
+    s3_key text NOT NULL,
+    s3_upload_id text NOT NULL,
+    size_bytes bigint NOT NULL,
+    sha256 text NOT NULL,
+    part_size integer NOT NULL,
+    parts_total integer NOT NULL,
+    status text DEFAULT 'open'::text NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT upload_one_target CHECK ((num_nonnulls(run_id, course_id) = 1)),
+    CONSTRAINT upload_part_size_check CHECK ((part_size > 0)),
+    CONSTRAINT upload_parts_total_check CHECK ((parts_total > 0)),
+    CONSTRAINT upload_sha256_check CHECK ((sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT upload_size_bytes_check CHECK ((size_bytes > 0)),
+    CONSTRAINT upload_status_check CHECK ((status = ANY (ARRAY['open'::text, 'complete'::text, 'aborted'::text, 'expired'::text])))
+);
+
+
+--
+-- Name: user_org_verification; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.user_org_verification (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    user_id uuid NOT NULL,
+    org_id uuid NOT NULL,
+    method text DEFAULT 'oidc_email'::text NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    verified_at timestamp with time zone,
+    evidence_ref text,
+    notes_json jsonb,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT user_org_verification_method_check CHECK ((method = ANY (ARRAY['oidc_email'::text, 'digilocker'::text, 'apaar'::text, 'nad'::text, 'manual'::text]))),
+    CONSTRAINT user_org_verification_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'verified'::text, 'rejected'::text, 'revoked'::text])))
+);
+
+
+--
+-- Name: audit_event_2026_12; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_2026_12 FOR VALUES FROM ('2026-12-01 00:00:00+05:30') TO ('2027-01-01 00:00:00+05:30');
+
+
+--
+-- Name: audit_event_2027_01; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_2027_01 FOR VALUES FROM ('2027-01-01 00:00:00+05:30') TO ('2027-02-01 00:00:00+05:30');
+
+
+--
+-- Name: audit_event_2027_02; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_2027_02 FOR VALUES FROM ('2027-02-01 00:00:00+05:30') TO ('2027-03-01 00:00:00+05:30');
+
+
+--
+-- Name: audit_event_2027_03; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_2027_03 FOR VALUES FROM ('2027-03-01 00:00:00+05:30') TO ('2027-04-01 00:00:00+05:30');
+
+
+--
+-- Name: audit_event_2027_04; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_2027_04 FOR VALUES FROM ('2027-04-01 00:00:00+05:30') TO ('2027-05-01 00:00:00+05:30');
+
+
+--
+-- Name: audit_event_2027_05; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_2027_05 FOR VALUES FROM ('2027-05-01 00:00:00+05:30') TO ('2027-06-01 00:00:00+05:30');
+
+
+--
+-- Name: audit_event_2027_06; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_2027_06 FOR VALUES FROM ('2027-06-01 00:00:00+05:30') TO ('2027-07-01 00:00:00+05:30');
+
+
+--
+-- Name: audit_event_2027_07; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_2027_07 FOR VALUES FROM ('2027-07-01 00:00:00+05:30') TO ('2027-08-01 00:00:00+05:30');
+
+
+--
+-- Name: audit_event_2027_08; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_2027_08 FOR VALUES FROM ('2027-08-01 00:00:00+05:30') TO ('2027-09-01 00:00:00+05:30');
+
+
+--
+-- Name: audit_event_2027_09; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_2027_09 FOR VALUES FROM ('2027-09-01 00:00:00+05:30') TO ('2027-10-01 00:00:00+05:30');
+
+
+--
+-- Name: audit_event_2027_10; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_2027_10 FOR VALUES FROM ('2027-10-01 00:00:00+05:30') TO ('2027-11-01 00:00:00+05:30');
+
+
+--
+-- Name: audit_event_2027_11; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_2027_11 FOR VALUES FROM ('2027-11-01 00:00:00+05:30') TO ('2027-12-01 00:00:00+05:30');
+
+
+--
+-- Name: audit_event_2027_12; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_2027_12 FOR VALUES FROM ('2027-12-01 00:00:00+05:30') TO ('2028-01-01 00:00:00+05:30');
+
+
+--
+-- Name: audit_event_default; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event ATTACH PARTITION public.audit_event_default DEFAULT;
+
+
+--
+-- Name: app_user app_user_oidc_subject_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_user
+    ADD CONSTRAINT app_user_oidc_subject_key UNIQUE (oidc_subject);
+
+
+--
+-- Name: app_user app_user_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.app_user
+    ADD CONSTRAINT app_user_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: attempt attempt_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.attempt
+    ADD CONSTRAINT attempt_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: audit_event audit_event_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event
+    ADD CONSTRAINT audit_event_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_2026_12 audit_event_2026_12_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_2026_12
+    ADD CONSTRAINT audit_event_2026_12_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_2027_01 audit_event_2027_01_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_2027_01
+    ADD CONSTRAINT audit_event_2027_01_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_2027_02 audit_event_2027_02_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_2027_02
+    ADD CONSTRAINT audit_event_2027_02_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_2027_03 audit_event_2027_03_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_2027_03
+    ADD CONSTRAINT audit_event_2027_03_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_2027_04 audit_event_2027_04_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_2027_04
+    ADD CONSTRAINT audit_event_2027_04_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_2027_05 audit_event_2027_05_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_2027_05
+    ADD CONSTRAINT audit_event_2027_05_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_2027_06 audit_event_2027_06_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_2027_06
+    ADD CONSTRAINT audit_event_2027_06_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_2027_07 audit_event_2027_07_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_2027_07
+    ADD CONSTRAINT audit_event_2027_07_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_2027_08 audit_event_2027_08_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_2027_08
+    ADD CONSTRAINT audit_event_2027_08_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_2027_09 audit_event_2027_09_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_2027_09
+    ADD CONSTRAINT audit_event_2027_09_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_2027_10 audit_event_2027_10_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_2027_10
+    ADD CONSTRAINT audit_event_2027_10_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_2027_11 audit_event_2027_11_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_2027_11
+    ADD CONSTRAINT audit_event_2027_11_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_2027_12 audit_event_2027_12_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_2027_12
+    ADD CONSTRAINT audit_event_2027_12_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: audit_event_default audit_event_default_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.audit_event_default
+    ADD CONSTRAINT audit_event_default_pkey PRIMARY KEY (id, occurred_at);
+
+
+--
+-- Name: certificate certificate_enrolment_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.certificate
+    ADD CONSTRAINT certificate_enrolment_id_key UNIQUE (enrolment_id);
+
+
+--
+-- Name: certificate certificate_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.certificate
+    ADD CONSTRAINT certificate_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: certificate certificate_serial_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.certificate
+    ADD CONSTRAINT certificate_serial_key UNIQUE (serial);
+
+
+--
+-- Name: consent consent_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.consent
+    ADD CONSTRAINT consent_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: course course_code_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.course
+    ADD CONSTRAINT course_code_key UNIQUE (code);
+
+
+--
+-- Name: course course_id_org_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.course
+    ADD CONSTRAINT course_id_org_id_key UNIQUE (id, org_id);
+
+
+--
+-- Name: course course_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.course
+    ADD CONSTRAINT course_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: course course_slug_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.course
+    ADD CONSTRAINT course_slug_key UNIQUE (slug);
+
+
+--
+-- Name: enrolment enrolment_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.enrolment
+    ADD CONSTRAINT enrolment_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: enrolment enrolment_user_id_run_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.enrolment
+    ADD CONSTRAINT enrolment_user_id_run_id_key UNIQUE (user_id, run_id);
+
+
+--
+-- Name: idempotency_key idempotency_key_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.idempotency_key
+    ADD CONSTRAINT idempotency_key_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: idempotency_key idempotency_key_user_id_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.idempotency_key
+    ADD CONSTRAINT idempotency_key_user_id_key_key UNIQUE (user_id, key);
+
+
+--
+-- Name: job job_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.job
+    ADD CONSTRAINT job_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: job job_upload_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.job
+    ADD CONSTRAINT job_upload_id_key UNIQUE (upload_id);
+
+
+--
+-- Name: notice notice_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.notice
+    ADD CONSTRAINT notice_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: org org_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.org
+    ADD CONSTRAINT org_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: platform_setting platform_setting_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.platform_setting
+    ADD CONSTRAINT platform_setting_key_key UNIQUE (key);
+
+
+--
+-- Name: platform_setting platform_setting_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.platform_setting
+    ADD CONSTRAINT platform_setting_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: progress progress_enrolment_id_item_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.progress
+    ADD CONSTRAINT progress_enrolment_id_item_id_key UNIQUE (enrolment_id, item_id);
+
+
+--
+-- Name: progress progress_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.progress
+    ADD CONSTRAINT progress_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: question_bank question_bank_course_id_version_no_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.question_bank
+    ADD CONSTRAINT question_bank_course_id_version_no_key UNIQUE (course_id, version_no);
+
+
+--
+-- Name: question_bank_item question_bank_item_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.question_bank_item
+    ADD CONSTRAINT question_bank_item_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: question_bank_item question_bank_item_question_bank_id_question_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.question_bank_item
+    ADD CONSTRAINT question_bank_item_question_bank_id_question_id_key UNIQUE (question_bank_id, question_id);
+
+
+--
+-- Name: question_bank question_bank_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.question_bank
+    ADD CONSTRAINT question_bank_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: role_grant role_grant_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.role_grant
+    ADD CONSTRAINT role_grant_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: role role_name_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.role
+    ADD CONSTRAINT role_name_key UNIQUE (name);
+
+
+--
+-- Name: role role_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.role
+    ADD CONSTRAINT role_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: run run_course_id_code_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.run
+    ADD CONSTRAINT run_course_id_code_key UNIQUE (course_id, code);
+
+
+--
+-- Name: run run_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.run
+    ADD CONSTRAINT run_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: schema_migrations schema_migrations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.schema_migrations
+    ADD CONSTRAINT schema_migrations_pkey PRIMARY KEY (version);
+
+
+--
+-- Name: upload upload_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.upload
+    ADD CONSTRAINT upload_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: user_org_verification user_org_verification_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.user_org_verification
+    ADD CONSTRAINT user_org_verification_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: app_user_email_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX app_user_email_idx ON public.app_user USING btree (lower(email));
+
+
+--
+-- Name: app_user_meta_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX app_user_meta_idx ON public.app_user USING gin (meta);
+
+
+--
+-- Name: attempt_enrolment_item_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX attempt_enrolment_item_idx ON public.attempt USING btree (enrolment_id, item_id);
+
+
+--
+-- Name: audit_event_actor_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_actor_idx ON ONLY public.audit_event USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2026_12_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2026_12_actor_user_id_occurred_at_idx ON public.audit_event_2026_12 USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_object_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_object_idx ON ONLY public.audit_event USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2026_12_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2026_12_object_id_occurred_at_idx ON public.audit_event_2026_12 USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_occurred_at_idx ON ONLY public.audit_event USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_2026_12_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2026_12_occurred_at_id_idx ON public.audit_event_2026_12 USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_org_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_org_idx ON ONLY public.audit_event USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2026_12_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2026_12_org_id_occurred_at_idx ON public.audit_event_2026_12 USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_run_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_run_idx ON ONLY public.audit_event USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2026_12_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2026_12_run_id_occurred_at_idx ON public.audit_event_2026_12 USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_01_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_01_actor_user_id_occurred_at_idx ON public.audit_event_2027_01 USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_01_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_01_object_id_occurred_at_idx ON public.audit_event_2027_01 USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_01_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_01_occurred_at_id_idx ON public.audit_event_2027_01 USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_2027_01_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_01_org_id_occurred_at_idx ON public.audit_event_2027_01 USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_01_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_01_run_id_occurred_at_idx ON public.audit_event_2027_01 USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_02_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_02_actor_user_id_occurred_at_idx ON public.audit_event_2027_02 USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_02_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_02_object_id_occurred_at_idx ON public.audit_event_2027_02 USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_02_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_02_occurred_at_id_idx ON public.audit_event_2027_02 USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_2027_02_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_02_org_id_occurred_at_idx ON public.audit_event_2027_02 USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_02_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_02_run_id_occurred_at_idx ON public.audit_event_2027_02 USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_03_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_03_actor_user_id_occurred_at_idx ON public.audit_event_2027_03 USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_03_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_03_object_id_occurred_at_idx ON public.audit_event_2027_03 USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_03_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_03_occurred_at_id_idx ON public.audit_event_2027_03 USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_2027_03_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_03_org_id_occurred_at_idx ON public.audit_event_2027_03 USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_03_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_03_run_id_occurred_at_idx ON public.audit_event_2027_03 USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_04_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_04_actor_user_id_occurred_at_idx ON public.audit_event_2027_04 USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_04_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_04_object_id_occurred_at_idx ON public.audit_event_2027_04 USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_04_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_04_occurred_at_id_idx ON public.audit_event_2027_04 USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_2027_04_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_04_org_id_occurred_at_idx ON public.audit_event_2027_04 USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_04_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_04_run_id_occurred_at_idx ON public.audit_event_2027_04 USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_05_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_05_actor_user_id_occurred_at_idx ON public.audit_event_2027_05 USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_05_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_05_object_id_occurred_at_idx ON public.audit_event_2027_05 USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_05_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_05_occurred_at_id_idx ON public.audit_event_2027_05 USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_2027_05_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_05_org_id_occurred_at_idx ON public.audit_event_2027_05 USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_05_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_05_run_id_occurred_at_idx ON public.audit_event_2027_05 USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_06_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_06_actor_user_id_occurred_at_idx ON public.audit_event_2027_06 USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_06_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_06_object_id_occurred_at_idx ON public.audit_event_2027_06 USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_06_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_06_occurred_at_id_idx ON public.audit_event_2027_06 USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_2027_06_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_06_org_id_occurred_at_idx ON public.audit_event_2027_06 USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_06_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_06_run_id_occurred_at_idx ON public.audit_event_2027_06 USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_07_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_07_actor_user_id_occurred_at_idx ON public.audit_event_2027_07 USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_07_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_07_object_id_occurred_at_idx ON public.audit_event_2027_07 USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_07_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_07_occurred_at_id_idx ON public.audit_event_2027_07 USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_2027_07_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_07_org_id_occurred_at_idx ON public.audit_event_2027_07 USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_07_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_07_run_id_occurred_at_idx ON public.audit_event_2027_07 USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_08_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_08_actor_user_id_occurred_at_idx ON public.audit_event_2027_08 USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_08_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_08_object_id_occurred_at_idx ON public.audit_event_2027_08 USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_08_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_08_occurred_at_id_idx ON public.audit_event_2027_08 USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_2027_08_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_08_org_id_occurred_at_idx ON public.audit_event_2027_08 USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_08_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_08_run_id_occurred_at_idx ON public.audit_event_2027_08 USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_09_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_09_actor_user_id_occurred_at_idx ON public.audit_event_2027_09 USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_09_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_09_object_id_occurred_at_idx ON public.audit_event_2027_09 USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_09_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_09_occurred_at_id_idx ON public.audit_event_2027_09 USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_2027_09_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_09_org_id_occurred_at_idx ON public.audit_event_2027_09 USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_09_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_09_run_id_occurred_at_idx ON public.audit_event_2027_09 USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_10_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_10_actor_user_id_occurred_at_idx ON public.audit_event_2027_10 USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_10_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_10_object_id_occurred_at_idx ON public.audit_event_2027_10 USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_10_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_10_occurred_at_id_idx ON public.audit_event_2027_10 USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_2027_10_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_10_org_id_occurred_at_idx ON public.audit_event_2027_10 USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_10_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_10_run_id_occurred_at_idx ON public.audit_event_2027_10 USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_11_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_11_actor_user_id_occurred_at_idx ON public.audit_event_2027_11 USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_11_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_11_object_id_occurred_at_idx ON public.audit_event_2027_11 USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_11_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_11_occurred_at_id_idx ON public.audit_event_2027_11 USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_2027_11_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_11_org_id_occurred_at_idx ON public.audit_event_2027_11 USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_11_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_11_run_id_occurred_at_idx ON public.audit_event_2027_11 USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_12_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_12_actor_user_id_occurred_at_idx ON public.audit_event_2027_12 USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_12_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_12_object_id_occurred_at_idx ON public.audit_event_2027_12 USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_12_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_12_occurred_at_id_idx ON public.audit_event_2027_12 USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_2027_12_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_12_org_id_occurred_at_idx ON public.audit_event_2027_12 USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_2027_12_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_2027_12_run_id_occurred_at_idx ON public.audit_event_2027_12 USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_default_actor_user_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_default_actor_user_id_occurred_at_idx ON public.audit_event_default USING btree (actor_user_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_default_object_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_default_object_id_occurred_at_idx ON public.audit_event_default USING btree (object_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_default_occurred_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_default_occurred_at_id_idx ON public.audit_event_default USING btree (occurred_at DESC, id);
+
+
+--
+-- Name: audit_event_default_org_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_default_org_id_occurred_at_idx ON public.audit_event_default USING btree (org_id, occurred_at DESC);
+
+
+--
+-- Name: audit_event_default_run_id_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX audit_event_default_run_id_occurred_at_idx ON public.audit_event_default USING btree (run_id, occurred_at DESC);
+
+
+--
+-- Name: consent_given_by_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX consent_given_by_idx ON public.consent USING btree (given_by) WHERE (given_by IS NOT NULL);
+
+
+--
+-- Name: consent_latest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX consent_latest_idx ON public.consent USING btree (user_id, purpose, recorded_at DESC);
+
+
+--
+-- Name: course_meta_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX course_meta_idx ON public.course USING gin (meta);
+
+
+--
+-- Name: course_org_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX course_org_id_idx ON public.course USING btree (org_id);
+
+
+--
+-- Name: enrolment_run_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX enrolment_run_id_idx ON public.enrolment USING btree (run_id);
+
+
+--
+-- Name: idempotency_key_expires_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idempotency_key_expires_at_idx ON public.idempotency_key USING btree (expires_at);
+
+
+--
+-- Name: job_course_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX job_course_id_idx ON public.job USING btree (course_id);
+
+
+--
+-- Name: job_created_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX job_created_at_idx ON public.job USING btree (created_at);
+
+
+--
+-- Name: job_created_by_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX job_created_by_idx ON public.job USING btree (created_by);
+
+
+--
+-- Name: job_queued_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX job_queued_idx ON public.job USING btree (created_at) WHERE (status = 'queued'::text);
+
+
+--
+-- Name: job_run_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX job_run_id_idx ON public.job USING btree (run_id);
+
+
+--
+-- Name: notice_unread_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX notice_unread_idx ON public.notice USING btree (user_id, created_at DESC) WHERE (read_at IS NULL);
+
+
+--
+-- Name: notice_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX notice_user_idx ON public.notice USING btree (user_id, created_at DESC);
+
+
+--
+-- Name: question_bank_item_tags_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX question_bank_item_tags_idx ON public.question_bank_item USING gin (tags);
+
+
+--
+-- Name: role_grant_granted_by_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX role_grant_granted_by_idx ON public.role_grant USING btree (granted_by) WHERE (granted_by IS NOT NULL);
+
+
+--
+-- Name: role_grant_role_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX role_grant_role_idx ON public.role_grant USING btree (role_id);
+
+
+--
+-- Name: role_grant_scope_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX role_grant_scope_idx ON public.role_grant USING btree (scope_type, scope_id);
+
+
+--
+-- Name: role_grant_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX role_grant_user_idx ON public.role_grant USING btree (user_id, scope_type, scope_id);
+
+
+--
+-- Name: run_meta_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX run_meta_idx ON public.run USING gin (meta);
+
+
+--
+-- Name: run_org_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX run_org_id_idx ON public.run USING btree (org_id);
+
+
+--
+-- Name: run_status_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX run_status_idx ON public.run USING btree (status);
+
+
+--
+-- Name: upload_course_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX upload_course_id_idx ON public.upload USING btree (course_id);
+
+
+--
+-- Name: upload_created_by_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX upload_created_by_idx ON public.upload USING btree (created_by);
+
+
+--
+-- Name: upload_open_expiry_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX upload_open_expiry_idx ON public.upload USING btree (expires_at) WHERE (status = 'open'::text);
+
+
+--
+-- Name: upload_run_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX upload_run_id_idx ON public.upload USING btree (run_id);
+
+
+--
+-- Name: user_org_verification_org_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX user_org_verification_org_idx ON public.user_org_verification USING btree (org_id);
+
+
+--
+-- Name: user_org_verification_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX user_org_verification_user_idx ON public.user_org_verification USING btree (user_id);
+
+
+--
+-- Name: audit_event_2026_12_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_2026_12_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2026_12_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_2026_12_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2026_12_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_2026_12_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_2026_12_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_2026_12_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2026_12_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_2026_12_pkey;
+
+
+--
+-- Name: audit_event_2026_12_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_2026_12_run_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_01_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_2027_01_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_01_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_2027_01_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_01_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_2027_01_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_2027_01_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_2027_01_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_01_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_2027_01_pkey;
+
+
+--
+-- Name: audit_event_2027_01_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_2027_01_run_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_02_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_2027_02_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_02_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_2027_02_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_02_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_2027_02_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_2027_02_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_2027_02_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_02_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_2027_02_pkey;
+
+
+--
+-- Name: audit_event_2027_02_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_2027_02_run_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_03_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_2027_03_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_03_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_2027_03_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_03_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_2027_03_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_2027_03_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_2027_03_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_03_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_2027_03_pkey;
+
+
+--
+-- Name: audit_event_2027_03_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_2027_03_run_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_04_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_2027_04_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_04_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_2027_04_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_04_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_2027_04_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_2027_04_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_2027_04_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_04_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_2027_04_pkey;
+
+
+--
+-- Name: audit_event_2027_04_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_2027_04_run_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_05_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_2027_05_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_05_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_2027_05_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_05_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_2027_05_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_2027_05_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_2027_05_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_05_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_2027_05_pkey;
+
+
+--
+-- Name: audit_event_2027_05_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_2027_05_run_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_06_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_2027_06_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_06_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_2027_06_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_06_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_2027_06_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_2027_06_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_2027_06_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_06_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_2027_06_pkey;
+
+
+--
+-- Name: audit_event_2027_06_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_2027_06_run_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_07_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_2027_07_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_07_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_2027_07_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_07_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_2027_07_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_2027_07_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_2027_07_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_07_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_2027_07_pkey;
+
+
+--
+-- Name: audit_event_2027_07_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_2027_07_run_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_08_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_2027_08_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_08_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_2027_08_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_08_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_2027_08_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_2027_08_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_2027_08_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_08_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_2027_08_pkey;
+
+
+--
+-- Name: audit_event_2027_08_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_2027_08_run_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_09_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_2027_09_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_09_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_2027_09_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_09_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_2027_09_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_2027_09_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_2027_09_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_09_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_2027_09_pkey;
+
+
+--
+-- Name: audit_event_2027_09_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_2027_09_run_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_10_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_2027_10_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_10_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_2027_10_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_10_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_2027_10_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_2027_10_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_2027_10_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_10_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_2027_10_pkey;
+
+
+--
+-- Name: audit_event_2027_10_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_2027_10_run_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_11_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_2027_11_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_11_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_2027_11_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_11_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_2027_11_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_2027_11_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_2027_11_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_11_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_2027_11_pkey;
+
+
+--
+-- Name: audit_event_2027_11_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_2027_11_run_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_12_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_2027_12_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_12_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_2027_12_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_12_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_2027_12_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_2027_12_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_2027_12_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_2027_12_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_2027_12_pkey;
+
+
+--
+-- Name: audit_event_2027_12_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_2027_12_run_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_default_actor_user_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_actor_idx ATTACH PARTITION public.audit_event_default_actor_user_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_default_object_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_object_idx ATTACH PARTITION public.audit_event_default_object_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_default_occurred_at_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_occurred_at_idx ATTACH PARTITION public.audit_event_default_occurred_at_id_idx;
+
+
+--
+-- Name: audit_event_default_org_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_org_idx ATTACH PARTITION public.audit_event_default_org_id_occurred_at_idx;
+
+
+--
+-- Name: audit_event_default_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_pkey ATTACH PARTITION public.audit_event_default_pkey;
+
+
+--
+-- Name: audit_event_default_run_id_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.audit_event_run_idx ATTACH PARTITION public.audit_event_default_run_id_occurred_at_idx;
+
+
+--
+-- Name: app_user app_user_10_is_minor; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER app_user_10_is_minor BEFORE INSERT OR UPDATE ON public.app_user FOR EACH ROW EXECUTE FUNCTION public.app_user_derive_is_minor();
+
+
+--
+-- Name: app_user app_user_20_identity_lock; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER app_user_20_identity_lock BEFORE UPDATE ON public.app_user FOR EACH ROW EXECUTE FUNCTION public.app_user_identity_lock();
+
+
+--
+-- Name: app_user app_user_25_apaar_lock; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER app_user_25_apaar_lock BEFORE INSERT OR UPDATE ON public.app_user FOR EACH ROW EXECUTE FUNCTION public.app_user_apaar_lock();
+
+
+--
+-- Name: app_user app_user_30_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER app_user_30_updated_at BEFORE UPDATE ON public.app_user FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: app_user app_user_no_delete; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER app_user_no_delete BEFORE DELETE ON public.app_user FOR EACH ROW EXECUTE FUNCTION public.forbid_change();
+
+
+--
+-- Name: attempt attempt_item_use; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER attempt_item_use BEFORE INSERT OR UPDATE OF enrolment_id, item_id, rev_no ON public.attempt FOR EACH ROW EXECUTE FUNCTION public.item_use_guard();
+
+
+--
+-- Name: attempt attempt_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER attempt_updated_at BEFORE UPDATE ON public.attempt FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: audit_event audit_event_append_only; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER audit_event_append_only BEFORE DELETE OR UPDATE ON public.audit_event FOR EACH ROW EXECUTE FUNCTION public.forbid_change();
+
+
+--
+-- Name: audit_event audit_event_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER audit_event_no_truncate BEFORE TRUNCATE ON public.audit_event FOR EACH STATEMENT EXECUTE FUNCTION public.forbid_change();
+
+
+--
+-- Name: certificate certificate_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER certificate_updated_at BEFORE UPDATE ON public.certificate FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: consent consent_append_only; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER consent_append_only BEFORE DELETE OR UPDATE ON public.consent FOR EACH ROW EXECUTE FUNCTION public.forbid_change();
+
+
+--
+-- Name: consent consent_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER consent_no_truncate BEFORE TRUNCATE ON public.consent FOR EACH STATEMENT EXECUTE FUNCTION public.forbid_change();
+
+
+--
+-- Name: course course_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER course_set_updated_at BEFORE UPDATE ON public.course FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: enrolment enrolment_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER enrolment_updated_at BEFORE UPDATE ON public.enrolment FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: idempotency_key idempotency_key_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER idempotency_key_updated_at BEFORE UPDATE ON public.idempotency_key FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: job job_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER job_set_updated_at BEFORE UPDATE ON public.job FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: org org_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER org_updated_at BEFORE UPDATE ON public.org FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: platform_setting platform_setting_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER platform_setting_updated_at BEFORE UPDATE ON public.platform_setting FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: progress progress_item_move; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER progress_item_move BEFORE UPDATE OF enrolment_id, item_id ON public.progress FOR EACH ROW WHEN (((old.item_id IS DISTINCT FROM new.item_id) OR (old.enrolment_id IS DISTINCT FROM new.enrolment_id))) EXECUTE FUNCTION public.item_use_guard();
+
+
+--
+-- Name: progress progress_item_use; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER progress_item_use BEFORE INSERT ON public.progress FOR EACH ROW EXECUTE FUNCTION public.item_use_guard();
+
+
+--
+-- Name: progress progress_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER progress_updated_at BEFORE UPDATE ON public.progress FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: question_bank question_bank_append_only; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER question_bank_append_only BEFORE DELETE OR UPDATE ON public.question_bank FOR EACH ROW EXECUTE FUNCTION public.forbid_change();
+
+
+--
+-- Name: question_bank_item question_bank_item_append_only; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER question_bank_item_append_only BEFORE DELETE OR UPDATE ON public.question_bank_item FOR EACH ROW EXECUTE FUNCTION public.forbid_change();
+
+
+--
+-- Name: question_bank_item question_bank_item_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER question_bank_item_no_truncate BEFORE TRUNCATE ON public.question_bank_item FOR EACH STATEMENT EXECUTE FUNCTION public.forbid_change();
+
+
+--
+-- Name: question_bank question_bank_no_truncate; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER question_bank_no_truncate BEFORE TRUNCATE ON public.question_bank FOR EACH STATEMENT EXECUTE FUNCTION public.forbid_change();
+
+
+--
+-- Name: role_grant role_grant_no_delete; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER role_grant_no_delete BEFORE DELETE ON public.role_grant FOR EACH ROW EXECUTE FUNCTION public.forbid_change();
+
+
+--
+-- Name: role_grant role_grant_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER role_grant_updated_at BEFORE UPDATE ON public.role_grant FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: role role_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER role_updated_at BEFORE UPDATE ON public.role FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: run run_revisions_guard; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER run_revisions_guard BEFORE UPDATE OF revisions ON public.run FOR EACH ROW EXECUTE FUNCTION public.run_revisions_guard();
+
+
+--
+-- Name: run run_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER run_set_updated_at BEFORE UPDATE ON public.run FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: upload upload_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER upload_set_updated_at BEFORE UPDATE ON public.upload FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: user_org_verification user_org_verification_updated_at; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER user_org_verification_updated_at BEFORE UPDATE ON public.user_org_verification FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+
+--
+-- Name: attempt attempt_enrolment_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.attempt
+    ADD CONSTRAINT attempt_enrolment_id_fkey FOREIGN KEY (enrolment_id) REFERENCES public.enrolment(id);
+
+
+--
+-- Name: attempt attempt_graded_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.attempt
+    ADD CONSTRAINT attempt_graded_by_fkey FOREIGN KEY (graded_by) REFERENCES public.app_user(id);
+
+
+--
+-- Name: audit_event audit_event_actor_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE public.audit_event
+    ADD CONSTRAINT audit_event_actor_user_id_fkey FOREIGN KEY (actor_user_id) REFERENCES public.app_user(id);
+
+
+--
+-- Name: audit_event audit_event_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE public.audit_event
+    ADD CONSTRAINT audit_event_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.org(id);
+
+
+--
+-- Name: audit_event audit_event_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE public.audit_event
+    ADD CONSTRAINT audit_event_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.run(id);
+
+
+--
+-- Name: certificate certificate_enrolment_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.certificate
+    ADD CONSTRAINT certificate_enrolment_id_fkey FOREIGN KEY (enrolment_id) REFERENCES public.enrolment(id);
+
+
+--
+-- Name: consent consent_given_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.consent
+    ADD CONSTRAINT consent_given_by_fkey FOREIGN KEY (given_by) REFERENCES public.app_user(id);
+
+
+--
+-- Name: consent consent_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.consent
+    ADD CONSTRAINT consent_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.app_user(id);
+
+
+--
+-- Name: course course_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.course
+    ADD CONSTRAINT course_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.org(id);
+
+
+--
+-- Name: enrolment enrolment_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.enrolment
+    ADD CONSTRAINT enrolment_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.run(id);
+
+
+--
+-- Name: enrolment enrolment_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.enrolment
+    ADD CONSTRAINT enrolment_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.app_user(id);
+
+
+--
+-- Name: idempotency_key idempotency_key_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.idempotency_key
+    ADD CONSTRAINT idempotency_key_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.app_user(id);
+
+
+--
+-- Name: job job_course_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.job
+    ADD CONSTRAINT job_course_id_fkey FOREIGN KEY (course_id) REFERENCES public.course(id);
+
+
+--
+-- Name: job job_created_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.job
+    ADD CONSTRAINT job_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.app_user(id);
+
+
+--
+-- Name: job job_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.job
+    ADD CONSTRAINT job_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.run(id);
+
+
+--
+-- Name: job job_upload_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.job
+    ADD CONSTRAINT job_upload_id_fkey FOREIGN KEY (upload_id) REFERENCES public.upload(id) ON DELETE SET NULL;
+
+
+--
+-- Name: notice notice_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.notice
+    ADD CONSTRAINT notice_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.app_user(id);
+
+
+--
+-- Name: platform_setting platform_setting_updated_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.platform_setting
+    ADD CONSTRAINT platform_setting_updated_by_fkey FOREIGN KEY (updated_by) REFERENCES public.app_user(id);
+
+
+--
+-- Name: progress progress_enrolment_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.progress
+    ADD CONSTRAINT progress_enrolment_id_fkey FOREIGN KEY (enrolment_id) REFERENCES public.enrolment(id);
+
+
+--
+-- Name: question_bank question_bank_course_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.question_bank
+    ADD CONSTRAINT question_bank_course_id_fkey FOREIGN KEY (course_id) REFERENCES public.course(id);
+
+
+--
+-- Name: question_bank question_bank_created_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.question_bank
+    ADD CONSTRAINT question_bank_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.app_user(id);
+
+
+--
+-- Name: question_bank_item question_bank_item_question_bank_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.question_bank_item
+    ADD CONSTRAINT question_bank_item_question_bank_id_fkey FOREIGN KEY (question_bank_id) REFERENCES public.question_bank(id);
+
+
+--
+-- Name: role_grant role_grant_granted_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.role_grant
+    ADD CONSTRAINT role_grant_granted_by_fkey FOREIGN KEY (granted_by) REFERENCES public.app_user(id);
+
+
+--
+-- Name: role_grant role_grant_role_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.role_grant
+    ADD CONSTRAINT role_grant_role_id_fkey FOREIGN KEY (role_id) REFERENCES public.role(id);
+
+
+--
+-- Name: role_grant role_grant_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.role_grant
+    ADD CONSTRAINT role_grant_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.app_user(id);
+
+
+--
+-- Name: run run_approved_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.run
+    ADD CONSTRAINT run_approved_by_fkey FOREIGN KEY (approved_by) REFERENCES public.app_user(id);
+
+
+--
+-- Name: run run_course_id_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.run
+    ADD CONSTRAINT run_course_id_org_id_fkey FOREIGN KEY (course_id, org_id) REFERENCES public.course(id, org_id);
+
+
+--
+-- Name: run run_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.run
+    ADD CONSTRAINT run_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.org(id);
+
+
+--
+-- Name: upload upload_course_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.upload
+    ADD CONSTRAINT upload_course_id_fkey FOREIGN KEY (course_id) REFERENCES public.course(id);
+
+
+--
+-- Name: upload upload_created_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.upload
+    ADD CONSTRAINT upload_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.app_user(id);
+
+
+--
+-- Name: upload upload_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.upload
+    ADD CONSTRAINT upload_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.run(id);
+
+
+--
+-- Name: user_org_verification user_org_verification_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.user_org_verification
+    ADD CONSTRAINT user_org_verification_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.org(id);
+
+
+--
+-- Name: user_org_verification user_org_verification_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.user_org_verification
+    ADD CONSTRAINT user_org_verification_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.app_user(id);
+
+
+--
+-- PostgreSQL database dump complete
+--
+
+\unrestrict dbmate
+
+
+--
+-- Dbmate schema migrations
+--
+
+INSERT INTO public.schema_migrations (version) VALUES
+    ('20261211000000'),
+    ('20261211000100'),
+    ('20261211000110'),
+    ('20261211000200'),
+    ('20261211000210'),
+    ('20261211000300'),
+    ('20261211000400'),
+    ('20261211000500'),
+    ('20261211000600'),
+    ('20261211000700');
