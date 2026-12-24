@@ -29,26 +29,26 @@ Core's migrations are in `src/core/`, copied from `commons` at `71a7eb0`, with n
 ones on top. Decided 2026-12-23: migrations have one source of truth, this
 repository. Until all of this is done there are two copies.
 
-1. **The API** reads `../commons/src/migrations`. Its `MIGRATIONS_DIRS` has to name
-   `src/core/migrations` of this repository instead. Replace the old folder, do not
-   add to it: the tool refuses the same version in two folders.
+1. **The API** has switched, on its `final-api` branch (api pull request 3,
+   2026-12-23). It reads `src/core/migrations` of this repository, checked out next
+   to it on `develop`.
 2. **The API's five temporary migrations** (`db/migrations`) are made again here, as
-   `20261223150000` to `20261223150300`. `access_check()` is the one of the `rbac`
-   repository (decided 2026-12-23, issues 6 and 9), in `20261223190000`. It takes the
-   scope chain as one `jsonb` array, so the API has to change its calls. It also
-   refuses a User who is not active, and a platform grant always counts, even if the
-   chain does not name the platform. The API removes
-   the five files when it switches, and not before this migration is there. With
-   both, `up` stops, because `display_name` exists already (tried). A database that
-   has the five must be made again.
+   `20261223150000` to `20261223150300`, and the API has removed its files.
+   `access_check()` is the one of the `rbac` repository (decided 2026-12-23, issues 6
+   and 9), in `20261223190000`. It takes the scope chain as one `jsonb` array, and
+   the API now calls it that way. It also refuses a User who is not active, and a
+   platform grant always counts, even if the chain does not name the platform.
+   A database that has the five temporary migrations must be made again: `up` stops
+   on it, because `display_name` exists already (tried).
    Not taken over: the audit object types `job` and `notice`, which the API no longer
    writes and `docs/api.md` does not list.
-3. **`rbac`** tests against a checkout of `commons` (`CORE_SRC`). To switch, it
-   removes its `20261221000500_access_check.sql`, because the functions exist here. It
-   also removes what else is here now: the grants and revokes of `EXECUTE` in
-   `20261221000700`, and the role and its `USAGE` in `20261221000100`. Left in, a
-   rollback of those files takes away the rights given here, and every permission
-   check fails (tried).
+3. **`rbac`** still has to switch to the Core of this repository, `src/core/migrations`
+   on `develop` (rbac issue 1). On its own `develop`, its checks use a small copy of
+   Core. To switch, it removes its `20261221000500_access_check.sql`, because the
+   functions exist here. It also removes what else is here now: the grants and
+   revokes of `EXECUTE` in `20261221000700`, and the role and its `USAGE` in
+   `20261221000100`. Left in, a rollback of those files takes away the rights given
+   here, and every permission check fails (tried).
    Its `tests/run.sh` has to read `src/core/migrations`, and must no longer expect a
    rollback to remove these functions. Its CI uses a small copy of Core
    (`tests/fixture/`), which does not have them, so it has to use this Core instead.
