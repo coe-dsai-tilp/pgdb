@@ -232,6 +232,26 @@ RESET ROLE;
 SELECT pg_temp.is_same('who got a notice', (SELECT string_agg(p.name || ' ' || n.kind || ' ' || n.text, ', ' ORDER BY p.name)
   FROM notice n JOIN person p ON p.id = n.user_id),
   'author run rejected, org_author run rejected, suspended account suspended');
+-- The learners of a Run: only an admin may tell them, and only those still in it. One
+-- is enrolled, one is done, one was removed, one withdrew, and one is in another Run.
+UPDATE enrolment SET status = 'completed' WHERE user_id = (SELECT id FROM person WHERE name = 'l4');
+UPDATE enrolment SET status = 'withdrawn' WHERE user_id = (SELECT id FROM person WHERE name = 'l3');
+INSERT INTO enrolment (user_id, run_id, source)
+  SELECT id, '00000000-0000-0000-0000-0000000000f1', 'self' FROM person WHERE name = 'other_mod';
+SET LOCAL ROLE commons_app;
+SELECT pg_temp.be('course_mod');
+SELECT pg_temp.is_same('notice to the learners by a moderator',
+  pg_temp.try('SELECT notify_run_learners(''00000000-0000-0000-0000-0000000000c1'', ''x'')'), 'forbidden');
+SELECT pg_temp.be('l1');
+SELECT pg_temp.is_same('notice to the learners by a learner',
+  pg_temp.try('SELECT notify_run_learners(''00000000-0000-0000-0000-0000000000c1'', ''x'')'), 'forbidden');
+SELECT pg_temp.be('admin');
+SELECT pg_temp.is_same('notice to the learners by an admin',
+  pg_temp.try('SELECT notify_run_learners(''00000000-0000-0000-0000-0000000000c1'', ''paused'')'), 'ok');
+RESET ROLE;
+SELECT pg_temp.is_same('learners who got a notice', (SELECT string_agg(p.name || ' ' || n.kind || ' ' || n.text, ', ' ORDER BY p.name)
+  FROM notice n JOIN person p ON p.id = n.user_id WHERE n.text IN ('paused', 'x')),
+  'l1 run paused, l4 run paused');
 SELECT set_config('test.n', (SELECT n.id::text FROM notice n WHERE n.kind = 'account' AND n.text = 'suspended'), true);
 SET LOCAL ROLE commons_app;
 SELECT pg_temp.be('author');
@@ -251,9 +271,10 @@ SELECT pg_temp.is_same('who may call', (
           WHERE a.grantee <> p.proowner), '-'), ', ' ORDER BY p.proname)
     FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.proname IN ('caller_ready', 'learner_add', 'learner_end',
       'enrol_self', 'withdraw_self', 'grant_run_learner', 'end_run_learner', 'grant_run_creator',
-      'mark_notice_read', 'notify_account', 'notify_run_authors')),
+      'mark_notice_read', 'notify_account', 'notify_run_authors', 'notify_run_learners')),
   'caller_ready -, end_run_learner commons_app, enrol_self commons_app, grant_run_creator commons_app, '
   'grant_run_learner commons_app, learner_add -, learner_end -, mark_notice_read commons_app, '
-  'notify_account commons_app, notify_run_authors commons_app, withdraw_self commons_app');
+  'notify_account commons_app, notify_run_authors commons_app, notify_run_learners commons_app, '
+  'withdraw_self commons_app');
 
 ROLLBACK;
