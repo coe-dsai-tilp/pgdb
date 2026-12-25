@@ -38,6 +38,7 @@ In [src/core/](../../src/core/):
 | `migrations/20261225180000_enrolment_functions` | Enrolling, withdrawing, and staff adding or removing a learner. The Enrolment, the learner grant and the audit events are written together |
 | `migrations/20261225180100_run_creator_roles` | Gives the creator of a new Run `author` and `course_moderator` on it, once |
 | `migrations/20261225180200_notice_functions` | Marks a Notice as read, and writes the Notices for one account or for the authors of a Run |
+| `migrations/20261225220000_notify_run_learners` | Writes the Notice for the learners of a Run that is suspended or back |
 | `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
 | `schema.sql` | Dump of the whole database |
 

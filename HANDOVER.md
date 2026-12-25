@@ -72,9 +72,11 @@ grant itself. So a moderator of a Course cannot read the grants on its Runs, or 
 `author` there (tried). They should also count a grant on the Course or the Org, as
 `run_scope_has()` does.
 
-Also pending: Notices for the learners of a Run and for every User. `docs/api.md` gives
-them to the Job `notice.fanout`, and there is no worker yet. With `rbac` on, the API
-cannot write them itself. The Notices of the forum need a way in too.
+Also pending: Notices for every User. `docs/api.md` gives them to the Job
+`notice.fanout`, and there is no worker yet. With `rbac` on, the API cannot write them
+itself. Those for the learners of a Run belong to that Job too. Until it is there,
+`notify_run_learners()` writes them in the call. The Notices of the forum need a way in
+too.
 
 Also pending: a constraint that an erased User has no `last_auth_time`, once the
 code that erases a User clears it.

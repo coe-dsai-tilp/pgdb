@@ -561,6 +561,26 @@ END $$;
 
 
 --
+-- Name: notify_run_learners(uuid, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.notify_run_learners(p_run uuid, p_text text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  me uuid := caller_ready();
+BEGIN
+  IF NOT (run_scope_has(me, 'run.takedown', p_run) OR run_scope_has(me, 'run.restore', p_run)) THEN
+    RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
+  END IF;
+  INSERT INTO notice (user_id, kind, text)
+  SELECT e.user_id, 'run', p_text FROM enrolment e
+   WHERE e.run_id = p_run AND e.status NOT IN ('withdrawn', 'removed');
+END $$;
+
+
+--
 -- Name: app_user; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3839,4 +3859,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261225170000'),
     ('20261225180000'),
     ('20261225180100'),
-    ('20261225180200');
+    ('20261225180200'),
+    ('20261225220000');

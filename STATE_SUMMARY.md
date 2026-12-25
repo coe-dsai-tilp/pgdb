@@ -20,7 +20,7 @@ its own. This is not released yet. How far apart the databases are hosted is ope
 | Area | Where | State |
 |------|-------|-------|
 | Architecture | `docs/architecture.md` | How the services are kept apart, what they get from Core, hosting |
-| Core | `src/core/`, `docs/core/` | 23 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
+| Core | `src/core/`, `docs/core/` | 24 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
 | Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
 | Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
 | Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
@@ -88,6 +88,10 @@ Run on 2026-12-23:
   seats, 5 get in. Someone who enrols while staff add them has one Enrolment and one
   grant. A copy of the API that calls the functions works, except where the policy of
   `rbac` below is in the way.
+- Core with `20261225220000`, on 18.7 and 16: `OK: 24 migrations`, and the 41 checks of
+  `rbac` pass on it. Eight faults put in on purpose are caught.
+- By hand, on 18.7 with `rbac` applied: a copy of the API that calls
+  `notify_run_learners()` suspends and restores a Run, and its learners get the Notices.
 
 What the search checks cover:
 
