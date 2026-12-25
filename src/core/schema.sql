@@ -220,6 +220,101 @@ BEGIN
 END $$;
 
 
+SET default_tablespace = '';
+
+SET default_table_access_method = heap;
+
+--
+-- Name: app_user; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.app_user (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    oidc_subject text NOT NULL,
+    legal_name text,
+    date_of_birth date,
+    is_minor boolean,
+    apaar_abc_id text,
+    apaar_locks_at timestamp with time zone,
+    identity_locked_at timestamp with time zone,
+    onboarding_ends_at timestamp with time zone NOT NULL,
+    onboarding_finished_at timestamp with time zone,
+    email text,
+    status text DEFAULT 'active'::text NOT NULL,
+    meta jsonb DEFAULT '{}'::jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_auth_time timestamp with time zone,
+    display_name text DEFAULT 'Curious Koel'::text NOT NULL,
+    guardian_email text,
+    CONSTRAINT app_user_display_name_valid CHECK ((((char_length(display_name) >= 1) AND (char_length(display_name) <= 64)) AND (display_name ~ '[[:alpha:]]'::text))),
+    CONSTRAINT app_user_email_present CHECK (((status = 'erased'::text) OR (email IS NOT NULL))),
+    CONSTRAINT app_user_erased_display_name CHECK (((status <> 'erased'::text) OR (display_name = 'erased user'::text))),
+    CONSTRAINT app_user_erased_guardian_email CHECK (((status <> 'erased'::text) OR (guardian_email IS NULL))),
+    CONSTRAINT app_user_erased_scrubbed CHECK (((status <> 'erased'::text) OR ((legal_name IS NULL) AND (date_of_birth IS NULL) AND (is_minor IS NULL) AND (apaar_abc_id IS NULL) AND (email IS NULL) AND (meta = '{}'::jsonb)))),
+    CONSTRAINT app_user_meta_check CHECK ((jsonb_typeof(meta) = 'object'::text)),
+    CONSTRAINT app_user_status_check CHECK ((status = ANY (ARRAY['active'::text, 'suspended'::text, 'erasure_pending'::text, 'erased'::text])))
+);
+
+
+--
+-- Name: resolve_user_at_sign_in(text, text, text, inet, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.resolve_user_at_sign_in(p_subject text, p_email text, p_display_name text, p_client_ip inet DEFAULT NULL::inet, p_request_id text DEFAULT NULL::text) RETURNS SETOF public.app_user
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  -- Every User has this role on the platform (docs/api.md, flow 1).
+  first_role CONSTANT text := 'run_auditor';
+  found_user app_user%ROWTYPE;
+  grant_id   uuid;
+BEGIN
+  IF p_subject IS NULL OR btrim(p_subject) = '' THEN
+    RAISE EXCEPTION 'the subject is missing' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO found_user FROM app_user WHERE oidc_subject = p_subject;
+  IF NOT FOUND THEN
+    IF p_email IS NULL OR btrim(p_email) = '' THEN
+      RETURN;
+    END IF;
+
+    INSERT INTO app_user (oidc_subject, email, display_name, onboarding_ends_at)
+    VALUES (p_subject, p_email, p_display_name, now() + coalesce(
+      (SELECT (value #>> '{}')::interval FROM platform_setting WHERE key = 'onboarding_window'),
+      interval 'P7D'))
+    ON CONFLICT (oidc_subject) DO NOTHING
+    RETURNING * INTO found_user;
+
+    IF FOUND THEN
+      INSERT INTO role_grant (user_id, role_id, scope_type)
+      SELECT found_user.id, id, 'platform' FROM role WHERE name = first_role
+      RETURNING id INTO grant_id;
+      IF grant_id IS NULL THEN
+        RAISE EXCEPTION 'the role % is missing', first_role USING ERRCODE = '23503';
+      END IF;
+
+      INSERT INTO audit_event (actor_user_id, action, object_type, object_id, client_ip, request_id, detail)
+      VALUES
+        (found_user.id, 'user.create', 'user', found_user.id, p_client_ip, p_request_id, '{}'),
+        (NULL, 'role.grant', 'role_grant', grant_id, p_client_ip, p_request_id,
+         jsonb_build_object('role', first_role, 'scope_type', 'platform', 'user', found_user.id));
+    ELSE
+      -- Another first call of the same User was quicker, and made everything.
+      SELECT * INTO found_user FROM app_user WHERE oidc_subject = p_subject;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'the User was made at the same time, try again' USING ERRCODE = '40001';
+      END IF;
+    END IF;
+  END IF;
+
+  PERFORM set_config('commons.user_id', found_user.id::text, true);
+  RETURN NEXT found_user;
+END $$;
+
+
 --
 -- Name: role_has(uuid, text, uuid, uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
 --
@@ -343,43 +438,6 @@ CREATE FUNCTION public.user_permissions(p_user uuid, p_names text[] DEFAULT NULL
      AND (g.valid_to IS NULL OR g.valid_to > now())
      AND (p_names IS NULL OR p.permission = ANY (p_names))
 $$;
-
-
-SET default_tablespace = '';
-
-SET default_table_access_method = heap;
-
---
--- Name: app_user; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.app_user (
-    id uuid DEFAULT gen_random_uuid() NOT NULL,
-    oidc_subject text NOT NULL,
-    legal_name text,
-    date_of_birth date,
-    is_minor boolean,
-    apaar_abc_id text,
-    apaar_locks_at timestamp with time zone,
-    identity_locked_at timestamp with time zone,
-    onboarding_ends_at timestamp with time zone NOT NULL,
-    onboarding_finished_at timestamp with time zone,
-    email text,
-    status text DEFAULT 'active'::text NOT NULL,
-    meta jsonb DEFAULT '{}'::jsonb NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    last_auth_time timestamp with time zone,
-    display_name text DEFAULT 'Curious Koel'::text NOT NULL,
-    guardian_email text,
-    CONSTRAINT app_user_display_name_valid CHECK ((((char_length(display_name) >= 1) AND (char_length(display_name) <= 64)) AND (display_name ~ '[[:alpha:]]'::text))),
-    CONSTRAINT app_user_email_present CHECK (((status = 'erased'::text) OR (email IS NOT NULL))),
-    CONSTRAINT app_user_erased_display_name CHECK (((status <> 'erased'::text) OR (display_name = 'erased user'::text))),
-    CONSTRAINT app_user_erased_guardian_email CHECK (((status <> 'erased'::text) OR (guardian_email IS NULL))),
-    CONSTRAINT app_user_erased_scrubbed CHECK (((status <> 'erased'::text) OR ((legal_name IS NULL) AND (date_of_birth IS NULL) AND (is_minor IS NULL) AND (apaar_abc_id IS NULL) AND (email IS NULL) AND (meta = '{}'::jsonb)))),
-    CONSTRAINT app_user_meta_check CHECK ((jsonb_typeof(meta) = 'object'::text)),
-    CONSTRAINT app_user_status_check CHECK ((status = ANY (ARRAY['active'::text, 'suspended'::text, 'erasure_pending'::text, 'erased'::text])))
-);
 
 
 --
@@ -3454,4 +3512,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261223150200'),
     ('20261223150300'),
     ('20261223190000'),
-    ('20261223200000');
+    ('20261223200000'),
+    ('20261225170000');
