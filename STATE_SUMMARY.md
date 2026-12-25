@@ -20,7 +20,7 @@ its own. This is not released yet. How far apart the databases are hosted is ope
 | Area | Where | State |
 |------|-------|-------|
 | Architecture | `docs/architecture.md` | How the services are kept apart, what they get from Core, hosting |
-| Core | `src/core/`, `docs/core/` | 20 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
+| Core | `src/core/`, `docs/core/` | 23 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
 | Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
 | Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
 | Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
@@ -82,6 +82,12 @@ Run on 2026-12-23:
 - By hand, on 18.7 with `rbac` applied: a copy of the API that calls
   `resolve_user_at_sign_in()` signs people in, and 20 first calls of one person at
   once make one User with one grant. The API itself does not call it yet.
+- Core with `20261225180000` to `20261225180200`, on 18.7 and 16: `OK: 23 migrations`,
+  and the 41 checks of `rbac` pass on it. Twenty-one faults put in on purpose are caught.
+- By hand, on 18.7 with `rbac` applied: of 40 people who enrol at once in a Run with 5
+  seats, 5 get in. Someone who enrols while staff add them has one Enrolment and one
+  grant. A copy of the API that calls the functions works, except where the policy of
+  `rbac` below is in the way.
 
 What the search checks cover:
 

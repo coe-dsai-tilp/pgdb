@@ -35,6 +35,9 @@ In [src/core/](../../src/core/):
 | `migrations/20261223190000_access_check` | The permission check, `access_check()`, with its helpers, and the role `commons_worker`. From `rbac` |
 | `migrations/20261223200000_audit_partitions_search_path` | Closes a way for the application to run code as the owner, through `audit_event_ensure_partitions()`. At most 24 months at a time |
 | `migrations/20261225170000_resolve_user_at_sign_in` | Finds the User of a sign-in, and makes them the first time, with their first role. For the API, once the row-level policies of `rbac` are on |
+| `migrations/20261225180000_enrolment_functions` | Enrolling, withdrawing, and staff adding or removing a learner. The Enrolment, the learner grant and the audit events are written together |
+| `migrations/20261225180100_run_creator_roles` | Gives the creator of a new Run `author` and `course_moderator` on it, once |
+| `migrations/20261225180200_notice_functions` | Marks a Notice as read, and writes the Notices for one account or for the authors of a Run |
 | `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
 | `schema.sql` | Dump of the whole database |
 
