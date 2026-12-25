@@ -1,6 +1,6 @@
 # State summary
 
-As of 2026-12-23. Written so a new reader can pick up cold. Read
+As of 2026-12-25. Written so a new reader can pick up cold. Read
 [HANDOVER.md](HANDOVER.md) next.
 
 ## Project
@@ -20,7 +20,7 @@ its own. This is not released yet. How far apart the databases are hosted is ope
 | Area | Where | State |
 |------|-------|-------|
 | Architecture | `docs/architecture.md` | How the services are kept apart, what they get from Core, hosting |
-| Core | `src/core/`, `docs/core/` | 19 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
+| Core | `src/core/`, `docs/core/` | 20 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
 | Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
 | Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
 | Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
@@ -77,6 +77,11 @@ Run on 2026-12-23:
   and delete the audit log (tried). Five faults put in on purpose are caught. One is
   a new function that runs as the owner without `pg_temp` last in its `search_path`.
   Rolling it back gives the earlier schema. The API was not tested on it.
+- Core with `20261225170000`, on 18.7 and 16: `OK: 20 migrations`, and the 41 checks
+  of `rbac` pass on it. Nine faults put in on purpose are caught.
+- By hand, on 18.7 with `rbac` applied: a copy of the API that calls
+  `resolve_user_at_sign_in()` signs people in, and 20 first calls of one person at
+  once make one User with one grant. The API itself does not call it yet.
 
 What the search checks cover:
 
