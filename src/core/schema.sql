@@ -153,6 +153,29 @@ END $$;
 
 
 --
+-- Name: caller_ready(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.caller_ready() RETURNS uuid
+    LANGUAGE plpgsql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  who app_user%ROWTYPE;
+BEGIN
+  SELECT * INTO who FROM app_user WHERE id = core_uid();
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'unauthenticated' USING ERRCODE = '42501';
+  ELSIF who.status <> 'active' THEN
+    RAISE EXCEPTION 'user-suspended' USING ERRCODE = '42501';
+  ELSIF who.onboarding_finished_at IS NULL THEN
+    RAISE EXCEPTION 'onboarding-required' USING ERRCODE = '42501';
+  END IF;
+  RETURN who.id;
+END $$;
+
+
+--
 -- Name: cleanup_expired(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -178,6 +201,87 @@ $$;
 
 
 --
+-- Name: end_run_learner(uuid, text, inet, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.end_run_learner(p_grant uuid, p_reason text, p_client_ip inet DEFAULT NULL::inet, p_request_id text DEFAULT NULL::text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  me  uuid := caller_ready();
+  g   role_grant%ROWTYPE;
+  e   enrolment%ROWTYPE;
+  org uuid;
+BEGIN
+  IF p_reason IS NULL OR btrim(p_reason) = '' THEN
+    RAISE EXCEPTION 'the reason is missing' USING ERRCODE = '22023';
+  END IF;
+  SELECT * INTO g FROM role_grant
+   WHERE id = p_grant AND scope_type = 'run' AND role_id = (SELECT id FROM role WHERE name = 'learner');
+  IF NOT FOUND OR NOT run_scope_has(me, 'role.grant:learner', g.scope_id) THEN
+    RAISE EXCEPTION 'not-found' USING ERRCODE = 'P0002';
+  END IF;
+
+  -- The Enrolment is locked before the grant, as when the learner withdraws.
+  SELECT * INTO e FROM enrolment WHERE user_id = g.user_id AND run_id = g.scope_id FOR UPDATE;
+  SELECT * INTO g FROM role_grant WHERE id = p_grant FOR UPDATE;
+  IF g.valid_to <= now() THEN
+    RAISE EXCEPTION 'invalid-transition' USING ERRCODE = '23514';
+  END IF;
+  SELECT org_id INTO org FROM run WHERE id = g.scope_id;
+
+  IF e.status IN ('enrolled', 'completed') THEN
+    UPDATE enrolment SET status = 'removed' WHERE id = e.id;
+    INSERT INTO audit_event (actor_user_id, action, object_type, object_id, org_id, run_id, client_ip, request_id, detail)
+    VALUES (me, 'enrolment.remove', 'enrolment', e.id, org, e.run_id, p_client_ip, p_request_id,
+            jsonb_build_object('from', e.status, 'reason', p_reason));
+  END IF;
+  PERFORM learner_end(g.user_id, g.scope_id, org, p_reason, p_client_ip, p_request_id);
+END $$;
+
+
+--
+-- Name: enrol_self(uuid, inet, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.enrol_self(p_run uuid, p_client_ip inet DEFAULT NULL::inet, p_request_id text DEFAULT NULL::text) RETURNS TABLE(enrolment_id uuid, reactivated boolean)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  me    uuid := caller_ready();
+  r     run%ROWTYPE;
+  taken bigint;
+BEGIN
+  -- The lock makes the callers of one Run wait for each other, so that two of them
+  -- cannot take the last seat.
+  SELECT * INTO r FROM run WHERE id = p_run FOR NO KEY UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'not-found' USING ERRCODE = 'P0002';
+  END IF;
+  IF (r.status IN ('scheduled', 'enrolling', 'running')
+      AND r.enrol_opens_at <= clock_timestamp() AND clock_timestamp() < r.enrol_closes_at) IS NOT TRUE THEN
+    RAISE EXCEPTION 'enrolment-closed' USING ERRCODE = '23514';
+  END IF;
+
+  -- A learner who has a seat hears that, also when the Run is full.
+  IF r.capacity IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM enrolment e WHERE e.run_id = r.id AND e.user_id = me
+                        AND e.status NOT IN ('withdrawn', 'removed')) THEN
+    SELECT count(*) INTO taken FROM enrolment e
+     WHERE e.run_id = r.id AND e.status NOT IN ('withdrawn', 'removed');
+    IF taken >= r.capacity THEN
+      RAISE EXCEPTION 'run-full' USING ERRCODE = '23514';
+    END IF;
+  END IF;
+
+  RETURN QUERY SELECT a.enrolment_id, a.reactivated
+    FROM learner_add(me, r, 'self', now(), NULL, p_client_ip, p_request_id) a;
+END $$;
+
+
+--
 -- Name: forbid_change(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -186,6 +290,71 @@ CREATE FUNCTION public.forbid_change() RETURNS trigger
     AS $$
 BEGIN
   RAISE EXCEPTION '% is append-only', TG_TABLE_NAME USING ERRCODE = '23514';
+END $$;
+
+
+--
+-- Name: grant_run_creator(uuid, inet, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.grant_run_creator(p_run uuid, p_client_ip inet DEFAULT NULL::inet, p_request_id text DEFAULT NULL::text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  me uuid := caller_ready();
+  r  run%ROWTYPE;
+  n  int;
+BEGIN
+  SELECT * INTO r FROM run WHERE id = p_run FOR NO KEY UPDATE;
+  IF NOT FOUND OR NOT role_has(me, 'run.create', NULL, r.course_id, r.org_id) THEN
+    RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
+  END IF;
+  IF r.status <> 'draft'
+     OR EXISTS (SELECT 1 FROM role_grant g WHERE g.scope_type = 'run' AND g.scope_id = r.id) THEN
+    RAISE EXCEPTION 'invalid-transition' USING ERRCODE = '23514';
+  END IF;
+
+  WITH given AS (
+    INSERT INTO role_grant (user_id, role_id, scope_type, scope_id, granted_by)
+    SELECT me, ro.id, 'run', r.id, me FROM role ro WHERE ro.name IN ('author', 'course_moderator')
+    RETURNING id, role_id)
+  INSERT INTO audit_event (actor_user_id, action, object_type, object_id, org_id, run_id, client_ip, request_id, detail)
+  SELECT me, 'role.grant', 'role_grant', given.id, r.org_id, r.id, p_client_ip, p_request_id,
+         jsonb_build_object('role', ro.name, 'scope_type', 'run', 'user', me, 'reason', 'run creator')
+    FROM given JOIN role ro ON ro.id = given.role_id;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  IF n <> 2 THEN
+    RAISE EXCEPTION 'a role of the creator is missing' USING ERRCODE = '23503';
+  END IF;
+END $$;
+
+
+--
+-- Name: grant_run_learner(uuid, uuid, timestamp with time zone, timestamp with time zone, inet, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.grant_run_learner(p_user uuid, p_run uuid, p_valid_from timestamp with time zone DEFAULT NULL::timestamp with time zone, p_valid_to timestamp with time zone DEFAULT NULL::timestamp with time zone, p_client_ip inet DEFAULT NULL::inet, p_request_id text DEFAULT NULL::text) RETURNS TABLE(grant_id uuid, enrolment_id uuid, reactivated boolean)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  me uuid := caller_ready();
+  r  run%ROWTYPE;
+BEGIN
+  IF NOT run_scope_has(me, 'role.grant:learner', p_run) THEN
+    RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
+  END IF;
+  SELECT * INTO r FROM run WHERE id = p_run FOR NO KEY UPDATE;
+
+  -- docs/api.md refuses a User who is suspended or not on-boarded.
+  IF NOT EXISTS (SELECT 1 FROM app_user u WHERE u.id = p_user AND u.status = 'active'
+                    AND u.onboarding_finished_at IS NOT NULL) THEN
+    RAISE EXCEPTION 'user-not-ready' USING ERRCODE = '23514';
+  END IF;
+
+  RETURN QUERY SELECT a.grant_id, a.enrolment_id, a.reactivated
+    FROM learner_add(p_user, r, 'admin', coalesce(p_valid_from, now()), p_valid_to, p_client_ip, p_request_id) a;
 END $$;
 
 
@@ -223,6 +392,173 @@ END $$;
 SET default_tablespace = '';
 
 SET default_table_access_method = heap;
+
+--
+-- Name: run; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.run (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    course_id uuid NOT NULL,
+    org_id uuid NOT NULL,
+    code text NOT NULL,
+    name text NOT NULL,
+    starts_at timestamp with time zone,
+    ends_at timestamp with time zone,
+    enrol_opens_at timestamp with time zone,
+    enrol_closes_at timestamp with time zone,
+    capacity integer,
+    certificate_rules jsonb,
+    meta jsonb DEFAULT '{}'::jsonb NOT NULL,
+    revisions jsonb DEFAULT '[]'::jsonb NOT NULL,
+    current_rev integer,
+    status text DEFAULT 'draft'::text NOT NULL,
+    access_mode text DEFAULT 'closed'::text NOT NULL,
+    access_audience text,
+    approved_by uuid,
+    approved_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT run_access_audience_check CHECK ((access_audience = ANY (ARRAY['all'::text, 'run_auditor'::text]))),
+    CONSTRAINT run_access_mode_check CHECK ((access_mode = ANY (ARRAY['open'::text, 'preview'::text, 'closed'::text]))),
+    CONSTRAINT run_approval_complete CHECK (((approved_by IS NULL) = (approved_at IS NULL))),
+    CONSTRAINT run_audience_matches_mode CHECK (((access_mode = 'closed'::text) = (access_audience IS NULL))),
+    CONSTRAINT run_capacity_check CHECK ((capacity > 0)),
+    CONSTRAINT run_code_check CHECK ((code ~ '^[0-9a-f]{3}$'::text)),
+    CONSTRAINT run_current_rev_exists CHECK (((current_rev >= 1) AND (current_rev <= jsonb_array_length(revisions)))),
+    CONSTRAINT run_ends_after_start CHECK ((ends_at > starts_at)),
+    CONSTRAINT run_enrol_closes_after_opens CHECK ((enrol_closes_at > enrol_opens_at)),
+    CONSTRAINT run_meta_check CHECK ((jsonb_typeof(meta) = 'object'::text)),
+    CONSTRAINT run_revisions_check CHECK ((jsonb_typeof(revisions) = 'array'::text)),
+    CONSTRAINT run_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'submitted'::text, 'scheduled'::text, 'enrolling'::text, 'running'::text, 'closed'::text, 'archived'::text, 'suspended'::text]))),
+    CONSTRAINT run_suspended_keeps_status CHECK (((status <> 'suspended'::text) OR (meta ? 'suspended_from'::text)))
+);
+
+
+--
+-- Name: learner_add(uuid, public.run, text, timestamp with time zone, timestamp with time zone, inet, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.learner_add(p_user uuid, p_run public.run, p_source text, p_valid_from timestamp with time zone, p_valid_to timestamp with time zone, p_client_ip inet, p_request_id text) RETURNS TABLE(enrolment_id uuid, grant_id uuid, reactivated boolean)
+    LANGUAGE plpgsql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  old_status text;
+BEGIN
+  SELECT e.id, e.status INTO enrolment_id, old_status
+    FROM enrolment e WHERE e.user_id = p_user AND e.run_id = p_run.id FOR UPDATE;
+  reactivated := FOUND;
+  IF reactivated AND old_status NOT IN ('withdrawn', 'removed') THEN
+    RAISE EXCEPTION 'already-enrolled' USING ERRCODE = '23514', DETAIL = enrolment_id::text;
+  END IF;
+
+  IF reactivated THEN
+    UPDATE enrolment e
+       SET status = 'enrolled', enrolled_at = now(), joined_rev = p_run.current_rev, source = p_source
+     WHERE e.id = enrolment_id;
+  ELSE
+    INSERT INTO enrolment (user_id, run_id, joined_rev, status, source)
+    VALUES (p_user, p_run.id, p_run.current_rev, 'enrolled', p_source)
+    RETURNING id INTO enrolment_id;
+  END IF;
+
+  INSERT INTO role_grant (user_id, role_id, scope_type, scope_id, valid_from, valid_to, granted_by)
+  SELECT p_user, r.id, 'run', p_run.id, p_valid_from, p_valid_to, core_uid()
+    FROM role r WHERE r.name = 'learner'
+  RETURNING id INTO STRICT grant_id;
+
+  INSERT INTO audit_event (actor_user_id, action, object_type, object_id, org_id, run_id, client_ip, request_id, detail)
+  VALUES
+    (core_uid(), CASE WHEN reactivated THEN 'enrolment.reactivate' ELSE 'enrolment.create' END,
+     'enrolment', enrolment_id, p_run.org_id, p_run.id, p_client_ip, p_request_id,
+     jsonb_build_object('source', p_source)),
+    (core_uid(), 'role.grant', 'role_grant', grant_id, p_run.org_id, p_run.id, p_client_ip, p_request_id,
+     jsonb_build_object('role', 'learner', 'scope_type', 'run', 'user', p_user));
+  RETURN NEXT;
+END $$;
+
+
+--
+-- Name: learner_end(uuid, uuid, uuid, text, inet, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.learner_end(p_user uuid, p_run uuid, p_org uuid, p_reason text, p_client_ip inet, p_request_id text) RETURNS void
+    LANGUAGE sql
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+  WITH ended AS (
+    UPDATE role_grant g SET valid_to = greatest(now(), g.valid_from)
+      FROM role r
+     WHERE r.id = g.role_id AND r.name = 'learner'
+       AND g.user_id = p_user AND g.scope_type = 'run' AND g.scope_id = p_run
+       AND (g.valid_to IS NULL OR g.valid_to > now())
+    RETURNING g.id)
+  INSERT INTO audit_event (actor_user_id, action, object_type, object_id, org_id, run_id, client_ip, request_id, detail)
+  SELECT core_uid(), 'role.revoke', 'role_grant', id, p_org, p_run, p_client_ip, p_request_id,
+         jsonb_build_object('role', 'learner', 'reason', p_reason)
+    FROM ended
+$$;
+
+
+--
+-- Name: mark_notice_read(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.mark_notice_read(p_notice uuid) RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+  UPDATE notice SET read_at = coalesce(read_at, now()) WHERE id = p_notice AND user_id = core_uid();
+  RETURN FOUND;
+END $$;
+
+
+--
+-- Name: notify_account(uuid, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.notify_account(p_user uuid, p_text text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  me uuid := caller_ready();
+BEGIN
+  IF NOT (role_has(me, 'user.suspend', NULL, NULL, NULL)
+       OR role_has(me, 'user.correct_identity', NULL, NULL, NULL)) THEN
+    RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
+  END IF;
+  INSERT INTO notice (user_id, kind, text) VALUES (p_user, 'account', p_text);
+END $$;
+
+
+--
+-- Name: notify_run_authors(uuid, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.notify_run_authors(p_run uuid, p_text text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  me uuid := caller_ready();
+BEGIN
+  IF NOT run_scope_has(me, 'run.reject', p_run) THEN
+    RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
+  END IF;
+  INSERT INTO notice (user_id, kind, text)
+  SELECT DISTINCT g.user_id, 'run', p_text
+    FROM run ru
+    JOIN role_grant g ON (g.scope_type = 'run' AND g.scope_id = ru.id)
+                      OR (g.scope_type = 'course' AND g.scope_id = ru.course_id)
+                      OR (g.scope_type = 'org' AND g.scope_id = ru.org_id)
+    JOIN role ro ON ro.id = g.role_id AND ro.name = 'author'
+   WHERE ru.id = p_run
+     AND g.valid_from <= now() AND (g.valid_to IS NULL OR g.valid_to > now());
+END $$;
+
 
 --
 -- Name: app_user; Type: TABLE; Schema: public; Owner: -
@@ -438,6 +774,35 @@ CREATE FUNCTION public.user_permissions(p_user uuid, p_names text[] DEFAULT NULL
      AND (g.valid_to IS NULL OR g.valid_to > now())
      AND (p_names IS NULL OR p.permission = ANY (p_names))
 $$;
+
+
+--
+-- Name: withdraw_self(uuid, inet, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.withdraw_self(p_enrolment uuid, p_client_ip inet DEFAULT NULL::inet, p_request_id text DEFAULT NULL::text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  me  uuid := caller_ready();
+  e   enrolment%ROWTYPE;
+  org uuid;
+BEGIN
+  SELECT * INTO e FROM enrolment WHERE id = p_enrolment AND user_id = me FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'not-found' USING ERRCODE = 'P0002';
+  ELSIF e.status NOT IN ('enrolled', 'completed') THEN
+    RAISE EXCEPTION 'invalid-transition' USING ERRCODE = '23514';
+  END IF;
+  SELECT org_id INTO org FROM run WHERE id = e.run_id;
+
+  UPDATE enrolment SET status = 'withdrawn' WHERE id = e.id;
+  INSERT INTO audit_event (actor_user_id, action, object_type, object_id, org_id, run_id, client_ip, request_id, detail)
+  VALUES (me, 'enrolment.withdraw', 'enrolment', e.id, org, e.run_id, p_client_ip, p_request_id,
+          jsonb_build_object('from', e.status));
+  PERFORM learner_end(me, e.run_id, org, 'withdrawn', p_client_ip, p_request_id);
+END $$;
 
 
 --
@@ -1063,48 +1428,6 @@ CREATE TABLE public.role_grant (
     CONSTRAINT role_grant_scope CHECK (((scope_type = 'platform'::text) = (scope_id IS NULL))),
     CONSTRAINT role_grant_scope_type_check CHECK ((scope_type = ANY (ARRAY['course'::text, 'run'::text, 'org'::text, 'platform'::text]))),
     CONSTRAINT role_grant_validity CHECK (((valid_to IS NULL) OR (valid_to >= valid_from)))
-);
-
-
---
--- Name: run; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.run (
-    id uuid DEFAULT gen_random_uuid() NOT NULL,
-    course_id uuid NOT NULL,
-    org_id uuid NOT NULL,
-    code text NOT NULL,
-    name text NOT NULL,
-    starts_at timestamp with time zone,
-    ends_at timestamp with time zone,
-    enrol_opens_at timestamp with time zone,
-    enrol_closes_at timestamp with time zone,
-    capacity integer,
-    certificate_rules jsonb,
-    meta jsonb DEFAULT '{}'::jsonb NOT NULL,
-    revisions jsonb DEFAULT '[]'::jsonb NOT NULL,
-    current_rev integer,
-    status text DEFAULT 'draft'::text NOT NULL,
-    access_mode text DEFAULT 'closed'::text NOT NULL,
-    access_audience text,
-    approved_by uuid,
-    approved_at timestamp with time zone,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT run_access_audience_check CHECK ((access_audience = ANY (ARRAY['all'::text, 'run_auditor'::text]))),
-    CONSTRAINT run_access_mode_check CHECK ((access_mode = ANY (ARRAY['open'::text, 'preview'::text, 'closed'::text]))),
-    CONSTRAINT run_approval_complete CHECK (((approved_by IS NULL) = (approved_at IS NULL))),
-    CONSTRAINT run_audience_matches_mode CHECK (((access_mode = 'closed'::text) = (access_audience IS NULL))),
-    CONSTRAINT run_capacity_check CHECK ((capacity > 0)),
-    CONSTRAINT run_code_check CHECK ((code ~ '^[0-9a-f]{3}$'::text)),
-    CONSTRAINT run_current_rev_exists CHECK (((current_rev >= 1) AND (current_rev <= jsonb_array_length(revisions)))),
-    CONSTRAINT run_ends_after_start CHECK ((ends_at > starts_at)),
-    CONSTRAINT run_enrol_closes_after_opens CHECK ((enrol_closes_at > enrol_opens_at)),
-    CONSTRAINT run_meta_check CHECK ((jsonb_typeof(meta) = 'object'::text)),
-    CONSTRAINT run_revisions_check CHECK ((jsonb_typeof(revisions) = 'array'::text)),
-    CONSTRAINT run_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'submitted'::text, 'scheduled'::text, 'enrolling'::text, 'running'::text, 'closed'::text, 'archived'::text, 'suspended'::text]))),
-    CONSTRAINT run_suspended_keeps_status CHECK (((status <> 'suspended'::text) OR (meta ? 'suspended_from'::text)))
 );
 
 
@@ -3513,4 +3836,7 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261223150300'),
     ('20261223190000'),
     ('20261223200000'),
-    ('20261225170000');
+    ('20261225170000'),
+    ('20261225180000'),
+    ('20261225180100'),
+    ('20261225180200');

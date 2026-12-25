@@ -67,6 +67,15 @@ repository. Until all of this is done there are two copies.
    `notice.create`, and `notice.ref` and `notice.idempotency_key`. The data model has
    `notice.link`, which is not made here, because nothing uses it yet.
 
+Also pending, in `rbac`: its policies on `role_grant` look only at the scope of the
+grant itself. So a moderator of a Course cannot read the grants on its Runs, or give
+`author` there (tried). They should also count a grant on the Course or the Org, as
+`run_scope_has()` does.
+
+Also pending: Notices for the learners of a Run and for every User. `docs/api.md` gives
+them to the Job `notice.fanout`, and there is no worker yet. With `rbac` on, the API
+cannot write them itself. The Notices of the forum need a way in too.
+
 Also pending: a constraint that an erased User has no `last_auth_time`, once the
 code that erases a User clears it.
 
