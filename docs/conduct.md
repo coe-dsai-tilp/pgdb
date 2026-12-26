@@ -16,4 +16,5 @@ conduct documents in [commons](https://github.com/coe-dsai-tilp/commons).
 - A feature reaches `develop` through a pull request, reviewed and merged by a
   second maintainer. The first set-up on 2026-12-21 (the schema, its move onto
   Core, and these documents) was merged directly, as an exception.
-- `master` changes only at a release _(assumed)_.
+- `master` changes only at a release _(assumed)_. A release sets `VERSION` and adds its
+  changes to `CHANGELOG.md`.

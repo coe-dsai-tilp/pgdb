@@ -42,22 +42,13 @@ repository. Until all of this is done there are two copies.
    on it, because `display_name` exists already (tried).
    Not taken over: the audit object types `job` and `notice`, which the API no longer
    writes and `docs/api.md` does not list.
-3. **`rbac`** still has to switch to the Core of this repository, `src/core/migrations`
-   on `develop` (rbac issue 1). On its own `develop`, its checks use a small copy of
-   Core. To switch, it removes its `20261221000500_access_check.sql`, because the
-   functions exist here. It also removes what else is here now: the grants and
-   revokes of `EXECUTE` in `20261221000700`, and the role and its `USAGE` in
-   `20261221000100`. Left in, a rollback of those files takes away the rights given
-   here, and every permission check fails (tried).
-   Its `tests/run.sh` has to read `src/core/migrations`, and must no longer expect a
-   rollback to remove these functions. Its CI uses a small copy of Core
-   (`tests/fixture/`), which does not have them, so it has to use this Core instead.
-   Apply all of Core first, then `rbac`: its versions are older than
-   `20261223190000`, and in one folder they would run before it and fail.
-   Its other migrations are not here yet: the rights of `commons_worker` on tables,
-   the row-level policies, the forum's roles and the rules for grants. Turn the
-   policies on only when the API sets `commons.user_id` in every transaction. Without
-   it `commons_app` sees no enrolments, for example.
+3. **`rbac`** has switched to the Core of this repository (rbac pull request 2). Apply all
+   of Core first, then `rbac`: its versions are older than `20261223190000`, and in one
+   folder they would run before it and fail.
+   The rights of `commons_worker` on tables, the row-level policies, the forum's roles and
+   the rules for grants are still in `rbac`. The policies need `commons.user_id` in every
+   transaction, and the API sets it. With them on, six tests of the API still fail. They
+   are listed in api pull request 5, and the cause is not known yet.
 4. **The infrastructure** builds an image with `src/migrations/` and
    `src/bootstrap/` of `commons`, and sets the folder in `infra/modules/maintenance`.
 5. **`commons`** still has its copy. What happens to it is for the instructor to
@@ -66,11 +57,6 @@ repository. Until all of this is done there are two copies.
    They also need the audit actions `org.create`, `revision.build`, `qb.build` and
    `notice.create`, and `notice.ref` and `notice.idempotency_key`. The data model has
    `notice.link`, which is not made here, because nothing uses it yet.
-
-Also pending, in `rbac`: its policies on `role_grant` look only at the scope of the
-grant itself. So a moderator of a Course cannot read the grants on its Runs, or give
-`author` there (tried). They should also count a grant on the Course or the Org, as
-`run_scope_has()` does.
 
 Also pending: Notices for every User. `docs/api.md` gives them to the Job
 `notice.fanout`, and there is no worker yet. With `rbac` on, the API cannot write them
@@ -96,11 +82,10 @@ Each of these belongs in `commons`, not here.
   and says nothing is cached beyond one request. The copy holds no permissions,
   and the forum draft also keeps names and ids from Core. But these settings help
   decide who finds what, so the copy needs to be allowed there.
-- A Core call that gives the status, access, start, current revision, Course and
-  Org of several Runs at once. `GET /internal/runs/{run}/scope` gives only ids
-  and names.
-- Search as a caller of Core, with its own service credential
-  (`docs/api-internal.md`), and search in the infrastructure plan (`infra/`).
+- The Core call that gives the settings of several Runs at once,
+  `GET /internal/runs/settings`, and search as a caller with its own service credential,
+  in `docs/api-internal.md`. Both are made in api pull request 5, which is not merged yet.
+- Search in the infrastructure plan (`infra/`).
 - The network paths from search to Core, to its database and to S3.
 - A way to hide one item at once, without a new revision. Today an item is
   hidden by a new revision that marks it `hidden`, or the whole Run is
@@ -108,12 +93,8 @@ Each of these belongs in `commons`, not here.
 
 ## Needed from the API
 
-- Its migration tool looks for the migrations of this repository in
-  `database/pgdb/src/migrations`, to apply them to Core's database. Since the move
-  into folders it finds none there on `develop`, and skips them. `master` has the
-  files of v0.1.0 there until the next release. Do not point the tool at
-  `src/search/migrations`: those are for the search database only, and fail in
-  Core's, which already has `set_updated_at()`. The step should be removed.
+- To complete a course through `complete_self()`. It does so in its pull request 5, which is
+  not merged yet. Until then, completing a course fails with `rbac` on.
 
 ## Pending in src/search/
 
@@ -122,23 +103,23 @@ Each of these belongs in `commons`, not here.
   between.
 - A function to delete the indexes of old revisions. Today they are kept, and
   only the current revision is searched.
+- A way to search in one Run only. The two search functions have no parameter for it, so
+  the service filters afterwards, and may miss some results.
 - Search speed on real data, and whether the HNSW index is used then.
 - The list of `modality` values and the bucket of the unit files are assumed.
 
 ## Open decisions
 
-1. Who builds the search service and the indexing worker. This repository holds
-   only the database. What the service must do is in
-   `docs/search/data-model.md`.
-2. How old the copy of a Run may be before search stops using it.
+1. How old the copy of a Run may be before search stops using it.
    `search_run.checked_at` has the time of the last answer from Core.
-3. The embedding model. The vector column is fixed at 1024 dimensions.
-4. Whether old revisions should stay searchable for their learners.
-5. How far apart the databases are hosted (issue 4). See `docs/architecture.md`,
+2. The embedding model. The `search` repository uses BGE-M3 for now. The vector column is
+   fixed at 1024 dimensions, so a model with another size needs a new migration.
+3. Whether old revisions should stay searchable for their learners.
+4. How far apart the databases are hosted (issue 4). See `docs/architecture.md`,
    "Hosting". Decide before real data goes in.
-6. The design of the forum's database, before its migrations come here from
+5. The design of the forum's database, before its migrations come here from
    `commons`.
-7. Whether Core also tells search about changes, with the regular check as a
+6. Whether Core also tells search about changes, with the regular check as a
    backup.
 
 ## First steps
