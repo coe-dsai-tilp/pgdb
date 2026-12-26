@@ -1,56 +1,144 @@
 # State summary
 
-As of 2026-12-21. Written so a new reader can pick up cold. Read
+As of 2026-12-26. Written so a new reader can pick up cold. Read
 [HANDOVER.md](HANDOVER.md) next.
 
 ## Project
 
-Search over the content of Runs, as a layer on the Core schema of `commons`.
-Core owns users, courses, Runs, content, roles and audit. This repository adds
-the search tables and the functions that search with Core's access rules.
+The databases of the services of the platform, one folder per service. Core, with
+users, courses, Runs, roles and permissions, came here from `commons` on 2026-12-23
+(see HANDOVER). Content search is the other service here. The forum's
+database is a draft in `commons`.
+
+v0.1.0 put the search tables in Core's database. Since 2026-12-22 search has a
+database of its own (issue 2, pull request 3), and since 2026-12-23 a folder of
+its own. Both are released as 1.0.0. How far apart the databases are hosted is open
+(issue 4), and nothing here depends on it.
 
 ## What exists
 
 | Area | Where | State |
 |------|-------|-------|
-| Migrations | `src/migrations/` | 3 files, `dbmate`, applied after Core. Dump in `src/schema.sql`. Checks pass |
-| Checks | `src/migrations/tests/` | Core, then apply, roll back, re-apply, and the search checks |
-| Data model | `docs/data-model.md` | Terms, diagram, tables, who finds what, searching, indexing |
+| Architecture | `docs/architecture.md` | How the services are kept apart, what they get from Core, hosting |
+| Core | `src/core/`, `docs/core/` | 25 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
+| Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
+| Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
+| Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
 | Conduct | `docs/conduct*.md` | General, migrations |
 
-## Tables
+## Search tables
 
 | Table | Holds |
 |-------|-------|
+| `search_run` | A copy of each Run's access settings, as Core last gave them |
 | `search_index` | One row per Run revision and embedding model, with its status |
 | `search_item` | The items of that revision, with their manifest flags and start |
 | `search_unit` | The text a model wrote from each part of an item, kept in S3 |
 | `search_chunk` | Chunks with their vector and keyword column. This is what search reads |
 
-## Checks, last run 2026-12-21
+## Checks
 
-- On PostgreSQL 18.0 with pgvector 0.8, on Core at `commons` `8ee6ee8`:
-  Core applied, then the 3 migrations applied, rolled back and re-applied.
-  `OK: 3 migrations on Core at 8ee6ee8`.
-- Who finds what: anonymous, on-boarded, learner, author and suspended Users,
-  against open, preview, closed, draft and suspended Runs, hidden, teaser,
-  preview and not yet started items, and an old revision. Vector and keyword
-  search, the model filter, the snippet cap, unfinished indexes and the
-  constraints.
-- Breaking the hidden-item rule or the suspended-User rule makes the checks
-  fail, so they test what they claim.
-- With the API (`coe-dsai-tilp/api` at `81bf883`), on 2026-12-21:
-  - The API's own tool (`cmd/migrate`) applied Core, the API's migration and
-    these 3 together, rolled these back and applied them again.
-  - The API builds, and all its tests pass, the 4 database tests included,
-    with and without these migrations.
-  - On the API's demo data, searches made from Go with `pgx`, as the API
-    would, returned for each User exactly the items Core's rules allow.
-  - For every demo User and Run, the running API and search agree on whether
-    the Run can be seen (44 of 44).
-  - The checks here pass with `EXTRA_MIGRATIONS=../api/db/migrations`.
-- Not tested: speed on real data, search quality, and the indexing worker,
-  which does not exist yet.
+Run on 2026-12-23:
+
+- On PostgreSQL 18.0 with pgvector 0.8.6, and on 16.16 with pgvector 1.0.0,
+  without Core: the 5 migrations applied, rolled back with nothing left, and
+  re-applied. `OK: 5 migrations`.
+- By hand, on both versions: Core, the forum and search as three databases on one
+  server. All installed, and the checks of search and of the forum passed. The
+  logins of Core and the forum could read no search table, and the search login
+  could not read the Core and forum tables tried.
+- The move into folders did not change the schema.
+- By hand, on 18.0: a second version of the decision table, written separately from
+  `commons`, against keyword search. For 6,000 random callers and 7,989 made-up
+  Runs, no difference. It shares the assumption that a Run with no start is open.
+- Faults put in on purpose: 14 that the checks used to miss, on rights, start times
+  and Run statuses, are now caught.
+
+- Core without its newest migration, on 18.7 and 16.16, as an owner that is not a superuser:
+  `OK: 17 migrations`. The 41 checks of the `rbac`
+  repository pass on it.
+- By hand, on both versions: the four migrations `20261223150000` to
+  `20261223150300` on a database with rows, and
+  back again, which gives the earlier schema. The demo data of the API loads.
+- By hand, on both versions: the API's migration tool applies them, and all tests of
+  the API (`final-api` at `30a4759`) pass, the same as on its own setup. This was with
+  its `access_check()` in a file of its own.
+
+- Core with `access_check()`, on 18.0 only: `OK: 18 migrations`. Its checks compare
+  who may act on three Runs with a table written by hand, as `commons_app` and as
+  `commons_worker`. Fourteen faults put in on purpose are caught. One is leaving
+  `pg_temp` out of the `search_path`: a caller with temporary tables named like the
+  real ones then gets every permission.
+- By hand, on 18.0: the 41 checks of `rbac` (`fix/rbac-checks-on-real-core`) pass on
+  this Core, in a copy without its own `access_check` file. With that file it stops,
+  because the functions exist already. The API was not tested on it.
+- Core with `20261223200000`, on 18.7 and 16.16: `OK: 19 migrations`. Before it, the
+  application could run code as the owner through `audit_event_ensure_partitions()`,
+  and delete the audit log (tried). Five faults put in on purpose are caught. One is
+  a new function that runs as the owner without `pg_temp` last in its `search_path`.
+  Rolling it back gives the earlier schema. The API was not tested on it.
+- Core with `20261225170000`, on 18.7 and 16: `OK: 20 migrations`, and the 41 checks
+  of `rbac` pass on it. Nine faults put in on purpose are caught.
+- By hand, on 18.7 with `rbac` applied: a copy of the API that calls
+  `resolve_user_at_sign_in()` signs people in, and 20 first calls of one person at
+  once make one User with one grant. The API calls it since then.
+- Core with `20261225180000` to `20261225180200`, on 18.7 and 16: `OK: 23 migrations`,
+  and the 41 checks of `rbac` pass on it. Twenty-one faults put in on purpose are caught.
+- By hand, on 18.7 with `rbac` applied: of 40 people who enrol at once in a Run with 5
+  seats, 5 get in. Someone who enrols while staff add them has one Enrolment and one
+  grant. A copy of the API that calls the functions works, except where the policy of
+  `rbac` below is in the way.
+- Core with `20261225220000`, on 18.7 and 16: `OK: 24 migrations`, and the 41 checks of
+  `rbac` pass on it. Eight faults put in on purpose are caught.
+- By hand, on 18.7 with `rbac` applied: a copy of the API that calls
+  `notify_run_learners()` suspends and restores a Run, and its learners get the Notices.
+- Core with `20261226140000`, on 18.7 and 16: `OK: 25 migrations`, and the 41 checks of
+  `rbac` (pull request 4) pass on it. Ten faults put in on purpose are caught.
+- By hand, on 18.7 with `rbac` applied: a copy of the API that calls `complete_self()`
+  completes a course with the last lesson. Of 10 calls at once, one completes it. The
+  API itself does so in its pull request 5, which is not merged yet.
+- By hand, on 18: Core with `rbac`, the API, the search service, the indexer and the UI
+  together, with the sample lessons and the real language model. The same question gave
+  each person only the lessons they may open, and nothing while the API was down.
+
+What the search checks cover:
+
+- Who finds what, by vector and by keyword: signed out, on-boarded, learner,
+  author and takedown permissions, on Run, Course, Org and platform scope,
+  against every row of the decision table that search can meet.
+- A late answer from Core does not undo a newer one. A status that search does
+  not know hides the Run. Permissions that cannot be read stop the search.
+- `search_app` can read no table. The worker cannot edit an item or a chunk. A
+  login of another service can read no search table and call no search function.
+- The complete list of rights on the search tables and functions.
+
+Run on 2026-12-22, on PostgreSQL 18.0, and not repeated since:
+
+- Breaking a rule makes the checks fail: tried for hidden items, suspended Runs,
+  Course scope, start times, late answers, function privileges and the order of
+  results.
+- Against v0.1.0 on the real Core schema, with 150 made-up Users, 400 Runs and
+  random roles, scopes and dates: both versions let every User, and someone
+  signed out, read exactly the same items.
+- By hand, on 20,000 made-up chunks in 500 Runs: vector search took 20 to 110 ms
+  and keyword search under 10 ms. Keyword search used its index. At that size
+  the planner chose an exact scan for vectors. Made to use the HNSW index, on
+  8,000 chunks of which a caller could read 160, it gave the same 100 results in
+  the same order.
+
+The migrations run as a database owner that is not a superuser, once a superuser
+has created the `vector` extension.
+
+Not tested: search on a machine of its own or on RDS, and speed and search quality on
+real data.
+
+## Audit
+
+Findings of the migrations audit in `commons` that pull request 3 answers: M1
+(own database), M2 (no direct access to the text), M3 (no copy of Core's
+permission check), M8, M9, M10, M13 and M18. M4 in part: no Core table is read,
+but the Run statuses and access values are still named here. M5 and M6 stay: the
+permission names and the decision table are copied, see HANDOVER.md.
 
 ## Open
 

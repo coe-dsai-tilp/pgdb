@@ -1,0 +1,76 @@
+# Core
+
+The database of Core: Users, Orgs, roles and grants, Courses, Runs, uploads,
+Jobs, enrolments, certificates, audit events and platform settings.
+
+The migrations came from [commons](https://github.com/coe-dsai-tilp/commons)
+(`src/migrations`, at `71a7eb0`) on 2026-12-23. Migrations have one source of
+truth, and it is this repository _(decided 2026-12-23)_. `commons` still has
+its copy, so change Core's schema only here.
+
+What the tables mean stays in `commons`:
+
+| To learn | Read in commons |
+|----------|-----------------|
+| The tables and their rules | [docs/data-model.md](https://github.com/coe-dsai-tilp/commons/blob/develop/docs/data-model.md) |
+| Retention, cleanup and the first platform admin | [docs/conduct-migrations.md](https://github.com/coe-dsai-tilp/commons/blob/develop/docs/conduct-migrations.md) |
+| The API, the Job kinds and the audit actions | [docs/api.md](https://github.com/coe-dsai-tilp/commons/blob/develop/docs/api.md) |
+
+A `docs/...` path in a comment of Core's SQL is a path in `commons`.
+
+## The files
+
+In [src/core/](../../src/core/):
+
+| File | Content |
+|------|---------|
+| `migrations/20261211*` | The ten files from `commons` |
+| `migrations/20261223120000_app_user_last_auth_time` | The last sign-in of a User, for the `user.login` event (API audit, M16) |
+| `migrations/20261223120100_job_kind_guardian_notify` | The Job kinds `guardian.notify` (M18) and `notice.fanout` |
+| `migrations/20261223120200_seed_paging_settings` | Three paging limits as platform settings (M22) |
+| `migrations/20261223150000_app_user_display_name` | The name shown to others. It has a default, so that writers that do not know the column keep working _(assumed)_ |
+| `migrations/20261223150100_app_user_guardian_email` | Where to tell the guardian of a minor |
+| `migrations/20261223150200_notice_forum` | Notices of kind `forum`, with `ref` and `idempotency_key` |
+| `migrations/20261223150300_audit_actions` | Six more audit actions |
+| `migrations/20261223190000_access_check` | The permission check, `access_check()`, with its helpers, and the role `commons_worker`. From `rbac` |
+| `migrations/20261223200000_audit_partitions_search_path` | Closes a way for the application to run code as the owner, through `audit_event_ensure_partitions()`. At most 24 months at a time |
+| `migrations/20261225170000_resolve_user_at_sign_in` | Finds the User of a sign-in, and makes them the first time, with their first role. For the API, once the row-level policies of `rbac` are on |
+| `migrations/20261225180000_enrolment_functions` | Enrolling, withdrawing, and staff adding or removing a learner. The Enrolment, the learner grant and the audit events are written together |
+| `migrations/20261225180100_run_creator_roles` | Gives the creator of a new Run `author` and `course_moderator` on it, once |
+| `migrations/20261225180200_notice_functions` | Marks a Notice as read, and writes the Notices for one account or for the authors of a Run |
+| `migrations/20261225220000_notify_run_learners` | Writes the Notice for the learners of a Run that is suspended or back |
+| `migrations/20261226140000_complete_self` | A learner completes their own Enrolment. Writes the audit event with it |
+| `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
+| `schema.sql` | Dump of the whole database |
+
+**Do not edit the ten files, not even a comment.** The API's migration tool stores
+a checksum of each file it applies, and stops if the file has changed.
+
+## Where Core differs from the other services
+
+- Its roles are `commons_app` and `commons_worker`, not `core_app` and `core_worker`.
+  The `rbac` repository and the infrastructure code use both names, and the `api`
+  repository uses `commons_app`. `commons_worker` is for the background jobs.
+  It can call the permission functions, and has no rights on tables yet.
+- Only `app_user`, `course` and `run` have `meta`. Adding it is pending in the `commons` handover.
+- Its checks need no pgvector.
+- The database needs UTF-8 and a locale other than `C`. In `C`, a display name in
+  Hindi has no letters, and is refused.
+
+## Set up and check
+
+Make a database with the migrations, not from `schema.sql`. The dump has no rights
+in it, so in a database made from it anyone can call the permission functions.
+
+```sh
+export DATABASE_URL="postgres://USER:PASSWORD@localhost:5432/core_dev?sslmode=disable"
+export DBMATE_MIGRATIONS_DIR=src/core/migrations
+
+dbmate --no-dump-schema up
+```
+
+To check a change, on a throwaway PostgreSQL:
+
+```sh
+src/core/migrations/tests/run.sh
+```
