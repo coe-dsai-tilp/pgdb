@@ -215,6 +215,40 @@ SELECT pg_temp.is_same('roles of the creator', (SELECT string_agg(r.name || ' ' 
 SELECT pg_temp.is_same('audit of the creator', (SELECT count(*)::text FROM audit_event
  WHERE run_id = '00000000-0000-0000-0000-0000000000e1' AND action = 'role.grant'), '2');
 
+-- Completing: only one's own, once, only when enrolled, and not in a suspended Run.
+SELECT set_config('test.' || p.name, e.id::text, true) FROM enrolment e JOIN person p ON p.id = e.user_id
+ WHERE p.name IN ('l1', 'l2', 'l3');
+CREATE FUNCTION pg_temp.complete(who text, whose text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pg_temp.be(who);
+  RETURN pg_temp.try(format('SELECT complete_self(%L, %L, %L)', current_setting('test.' || whose), '10.0.0.2', 'done-' || who));
+END $$;
+UPDATE app_user SET status = 'suspended' WHERE id = (SELECT id FROM person WHERE name = 'l3');
+ALTER TABLE run DISABLE TRIGGER USER;
+UPDATE run SET status = 'suspended', meta = '{"suspended_from": "running"}' WHERE id = '00000000-0000-0000-0000-0000000000c1';
+SET LOCAL ROLE commons_app;
+SELECT pg_temp.is_same('complete in a suspended run', pg_temp.complete('l1', 'l1'), 'invalid-transition');
+RESET ROLE;
+UPDATE run SET status = 'running', meta = '{}' WHERE id = '00000000-0000-0000-0000-0000000000c1';
+ALTER TABLE run ENABLE TRIGGER USER;
+SET LOCAL ROLE commons_app;
+SELECT pg_temp.is_same('complete as nobody',           pg_temp.complete('nobody', 'l1'),     'unauthenticated');
+SELECT pg_temp.is_same('complete as a suspended user', pg_temp.complete('l3', 'l3'),         'user-suspended');
+SELECT pg_temp.is_same('complete another',             pg_temp.complete('l4', 'l1'),         'not-found');
+SELECT pg_temp.is_same('complete by a moderator',      pg_temp.complete('course_mod', 'l1'), 'not-found');
+SELECT pg_temp.is_same('complete when removed',        pg_temp.complete('l2', 'l2'),         'invalid-transition');
+SELECT pg_temp.is_same('complete',                     pg_temp.complete('l1', 'l1'),         'ok');
+SELECT pg_temp.is_same('complete twice',               pg_temp.complete('l1', 'l1'),         'invalid-transition');
+RESET ROLE;
+SELECT pg_temp.is_same('completed', pg_temp.state('l1', 'c1'), 'completed admin 1 1');
+SELECT pg_temp.is_same('others stay as they were', pg_temp.state('l2', 'c1') || ', ' || pg_temp.state('l3', 'c1'),
+  'removed self 1 0, enrolled self 1 1');
+SELECT pg_temp.is_same('audit of completing', (SELECT string_agg(concat_ws(' ', p.name, a.object_type, a.request_id,
+    host(a.client_ip), a.object_id = current_setting('test.l1')::uuid, right(a.run_id::text, 2), right(a.org_id::text, 2)), ', ')
+  FROM audit_event a JOIN person p ON p.id = a.actor_user_id WHERE a.action = 'enrolment.complete'),
+  'l1 enrolment done-l1 10.0.0.2 t c1 a1');
+UPDATE app_user SET status = 'active' WHERE id = (SELECT id FROM person WHERE name = 'l3');
+
 -- Notices.
 SET LOCAL ROLE commons_app;
 SELECT pg_temp.be('course_mod');
@@ -270,9 +304,9 @@ SELECT pg_temp.is_same('who may call', (
            FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a LEFT JOIN pg_roles r ON r.oid = a.grantee
           WHERE a.grantee <> p.proowner), '-'), ', ' ORDER BY p.proname)
     FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.proname IN ('caller_ready', 'learner_add', 'learner_end',
-      'enrol_self', 'withdraw_self', 'grant_run_learner', 'end_run_learner', 'grant_run_creator',
+      'enrol_self', 'withdraw_self', 'complete_self', 'grant_run_learner', 'end_run_learner', 'grant_run_creator',
       'mark_notice_read', 'notify_account', 'notify_run_authors', 'notify_run_learners')),
-  'caller_ready -, end_run_learner commons_app, enrol_self commons_app, grant_run_creator commons_app, '
+  'caller_ready -, complete_self commons_app, end_run_learner commons_app, enrol_self commons_app, grant_run_creator commons_app, '
   'grant_run_learner commons_app, learner_add -, learner_end -, mark_notice_read commons_app, '
   'notify_account commons_app, notify_run_authors commons_app, notify_run_learners commons_app, '
   'withdraw_self commons_app');

@@ -281,11 +281,12 @@ The database cannot do these. They are for the service, which does not exist yet
    answer. Refuse a suspended User, as Core does.
 2. Before answering, check the Runs found with Core, and drop any whose access or
    revision has changed. The copy narrows the search. Core has the last word.
-3. Wait only briefly for Core. If it does not answer, search without
-   permissions, so that only public results are returned.
+3. Wait only briefly for Core. If it does not answer, return an error and no
+   results, not even public ones. The copy may be old: a Run suspended just before
+   would still be found.
 
-While Core is down, a Run suspended just before may still be found, until the
-worker reaches Core again.
+Someone signed out has no permissions to ask for. The service skips step 1 for them,
+searches without permissions, and still does step 2.
 
 ## Indexing
 

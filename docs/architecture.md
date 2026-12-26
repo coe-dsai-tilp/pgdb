@@ -52,7 +52,7 @@ what a caller may see is still open there, so rules 3 and 5 are _(assumed)_.
    Nobody else is given rights on its tables, so no service can read the tables of
    another, even on one server.
 5. **When Core is down, nobody's permissions can be checked.** So a service shows
-   nothing that needs a permission.
+   nothing that needs a permission. Search shows nothing at all.
 
 ## Search and the forum
 
@@ -61,7 +61,7 @@ what a caller may see is still open there, so rules 3 and 5 are _(assumed)_.
 | Permissions | From Core on each request, set as `forum.grants` | From Core on each request, set as `search.grants` |
 | Copied from Core | Display names, and the ids of the Run, Course and Org of a thread | The same ids, and Run settings: status, access, start and current revision |
 | Someone signed out | Sees nothing | Finds public content |
-| While Core is down | Cannot check permissions. What still works is open (scenario F7) | Finds what was public when Core last answered |
+| While Core is down | Cannot check permissions. What still works is open (scenario F7) | Finds nothing. The service returns an error |
 | How the database enforces it | Row-level security | The API may only call two search functions, and can read no table |
 
 The Run settings that search copies hold no permissions. But a Run's status and
