@@ -273,7 +273,7 @@ language in use, and matches a chunk only in its own.
 
 ### What the search service must do
 
-The database cannot do these. They are for the service, which does not exist yet.
+The database cannot do these. They are for the service, in the `search` repository.
 
 1. Ask Core for the caller's permissions on every request:
    `GET /users/me/permissions` with `content.read_enrolled`, `content.read`,

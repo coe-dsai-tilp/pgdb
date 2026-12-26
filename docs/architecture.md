@@ -33,8 +33,9 @@ Core's database came here from `commons` on 2026-12-23, see
 [core/](core/README.md). It is still a database of its own.
 
 The databases exist, and the Core API is being built in
-[api](https://github.com/coe-dsai-tilp/api). The search service, the indexing
-worker and the forum service are not built.
+[api](https://github.com/coe-dsai-tilp/api). The search service and the indexing
+worker are in [search](https://github.com/coe-dsai-tilp/search). The forum service is
+not built.
 
 ## Rules
 

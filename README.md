@@ -9,7 +9,7 @@ authority. Where the two disagree, follow `commons`.
 | Service | State | Read |
 |---------|-------|------|
 | Core | Users, courses, Runs, roles and permissions. Brought here from `commons`, which still has a copy | [docs/core/](docs/core/README.md) |
-| Content search | Built and checked here. The service that uses it does not exist yet | [docs/search/](docs/search/README.md) |
+| Content search | Built and checked here. The service and the indexer that use it are in [search](https://github.com/coe-dsai-tilp/search) | [docs/search/](docs/search/README.md) |
 | Forum | A draft, in `commons` (`src/forum/`, `docs/forum/`). Its migrations come here later | [commons](https://github.com/coe-dsai-tilp/commons/tree/develop/docs/forum) |
 
 This repository holds schemas only. There is no application code here.
@@ -20,6 +20,7 @@ This repository holds schemas only. There is no application code here.
 |----------|------|
 | How the services are kept apart, and what each gets from Core | [docs/architecture.md](docs/architecture.md) |
 | What exists now and what was tested | [STATE_SUMMARY.md](STATE_SUMMARY.md) |
+| What changed in each version | [CHANGELOG.md](CHANGELOG.md) |
 | What is pending or undecided | [HANDOVER.md](HANDOVER.md) |
 | How to work here: branches, commits, reviews | [docs/conduct.md](docs/conduct.md) |
 | How to write and run a migration | [docs/conduct-migrations.md](docs/conduct-migrations.md) |
@@ -37,7 +38,6 @@ This sets up the search database. For Core, see
 ```sh
 git clone https://github.com/coe-dsai-tilp/pgdb.git
 cd pgdb
-git switch develop
 
 export DATABASE_URL="postgres://USER:PASSWORD@localhost:5432/search_dev?sslmode=disable"
 export DBMATE_MIGRATIONS_DIR=src/search/migrations
