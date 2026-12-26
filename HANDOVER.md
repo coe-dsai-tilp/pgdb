@@ -65,6 +65,9 @@ itself. Those for the learners of a Run belong to that Job too. Until it is ther
 `notify_run_learners()` writes them in the call, and `notify_consent_change()` those for
 every User.
 
+Also pending: a worker for Core. `move_due_runs()` is there for it, and until it is
+called regularly, a Run keeps its status when its dates come (api issue 12).
+
 Also pending: a constraint that an erased User has no `last_auth_time`, once the
 code that erases a User clears it.
 
