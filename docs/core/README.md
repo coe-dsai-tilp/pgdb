@@ -41,6 +41,7 @@ In [src/core/](../../src/core/):
 | `migrations/20261225220000_notify_run_learners` | Writes the Notice for the learners of a Run that is suspended or back |
 | `migrations/20261226140000_complete_self` | A learner completes their own Enrolment. Writes the audit event with it |
 | `migrations/20261226233000_user_reads_and_service_calls` | Reading, looking up and finding other Users by the rules of `docs/api.md`, the Notice of a changed privacy notice, and the two calls of the forum |
+| `migrations/20261227010000_move_due_runs` | Moves the Runs whose dates have come to their next status, for the worker. Writes the audit events, and the Job for the repository of a Run that closed |
 | `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
 | `schema.sql` | Dump of the whole database |
 
@@ -52,7 +53,8 @@ a checksum of each file it applies, and stops if the file has changed.
 - Its roles are `commons_app` and `commons_worker`, not `core_app` and `core_worker`.
   The `rbac` repository and the infrastructure code use both names, and the `api`
   repository uses `commons_app`. `commons_worker` is for the background jobs.
-  It can call the permission functions, and has no rights on tables yet.
+  It can call the permission functions and `move_due_runs()`, and has no rights on
+  tables yet.
 - Only `app_user`, `course` and `run` have `meta`. Adding it is pending in the `commons` handover.
 - Its checks need no pgvector.
 - The database needs UTF-8 and a locale other than `C`. In `C`, a display name in

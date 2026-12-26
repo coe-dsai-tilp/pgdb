@@ -623,6 +623,50 @@ $$;
 
 
 --
+-- Name: move_due_runs(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.move_due_runs(p_limit integer DEFAULT 100) RETURNS TABLE(run_id uuid, old_status text, new_status text)
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+  IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 1000 THEN
+    RAISE EXCEPTION 'limit-out-of-range' USING ERRCODE = '22023';
+  END IF;
+  RETURN QUERY
+  WITH due AS (
+    SELECT r.id, r.org_id, r.status AS old, i.status AS new
+      FROM run r
+     CROSS JOIN LATERAL (SELECT CASE
+             WHEN r.ends_at        <= now() THEN 'closed'
+             WHEN r.starts_at      <= now() THEN 'running'
+             WHEN r.enrol_opens_at <= now() THEN 'enrolling'
+             ELSE 'scheduled' END AS status) i
+     WHERE (r.status = 'scheduled' AND i.status IN ('enrolling', 'running', 'closed'))
+        OR (r.status = 'enrolling' AND i.status IN ('running', 'closed'))
+        OR (r.status = 'running'   AND i.status = 'closed')
+     LIMIT p_limit
+       FOR NO KEY UPDATE OF r SKIP LOCKED
+  ), moved AS (
+    UPDATE run r SET status = due.new FROM due WHERE r.id = due.id
+    RETURNING r.id, r.org_id, due.old, due.new
+  ), events AS (
+    -- The system did it, so there is no actor.
+    INSERT INTO audit_event (action, object_type, object_id, org_id, run_id, detail)
+    SELECT 'run.move', 'run', m.id, m.org_id, m.id,
+           jsonb_build_object('from', m.old, 'to', m.new, 'cause', 'date reached')
+      FROM moved m
+  ), repo AS (
+    -- The repository of a closed Run is read-only. The params are those of the API.
+    INSERT INTO job (kind, run_id, params)
+    SELECT 'repo.sync_access', m.id, jsonb_build_object('run', m.id) FROM moved m WHERE m.new = 'closed'
+  )
+  SELECT m.id, m.old, m.new FROM moved m;
+END $$;
+
+
+--
 -- Name: notify_account(uuid, text); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -4031,4 +4075,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261225180200'),
     ('20261225220000'),
     ('20261226140000'),
-    ('20261226233000');
+    ('20261226233000'),
+    ('20261227010000');
