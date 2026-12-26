@@ -1,0 +1,77 @@
+-- The people and helpers of the checks in this folder. Included by them, in their
+-- transaction. The permissions are those of the role table in commons, docs/data-model.md.
+CREATE FUNCTION pg_temp.id(n int) RETURNS uuid LANGUAGE sql IMMUTABLE AS
+  $$ SELECT ('00000000-0000-0000-0000-' || lpad(n::text, 12, '0'))::uuid $$;
+
+-- Org 31 has Course 21 with Run 11, and Course 22 with Run 12. Org 33 has Course 23 with Run 13.
+CREATE TEMP TABLE person (name text PRIMARY KEY, id uuid, perms text[], scope_type text, scope_id uuid);
+GRANT SELECT ON person TO forum_app, forum_worker;
+INSERT INTO person VALUES
+  ('ann',        pg_temp.id(101), '{post.read,post.create,content.read}', 'run', pg_temp.id(11)),
+  ('bob',        pg_temp.id(102), '{post.read,post.create,content.read}', 'run', pg_temp.id(11)),
+  ('cat',        pg_temp.id(103), '{post.read,post.create,content.read}', 'run', pg_temp.id(12)),
+  ('mod',        pg_temp.id(104), '{post.read,post.create,post.moderate,report.handle,infraction.record}', 'run', pg_temp.id(11)),
+  ('mod_course', pg_temp.id(105), '{post.read,post.create,post.moderate,report.handle,infraction.record}', 'course', pg_temp.id(21)),
+  ('mod_other',  pg_temp.id(106), '{post.read,post.create,post.moderate,report.handle,infraction.record}', 'run', pg_temp.id(12)),
+  ('author',     pg_temp.id(107), '{post.read,content.read,run.write,note.create}', 'run', pg_temp.id(11)),
+  ('officer',    pg_temp.id(108), '{grievance.handle}', 'org', pg_temp.id(31)),
+  ('officer_33', pg_temp.id(109), '{grievance.handle}', 'org', pg_temp.id(33)),
+  ('officer_all', pg_temp.id(110), '{grievance.handle}', 'platform', NULL),
+  ('admin',      pg_temp.id(111), '{note.create,note.read,infraction.record,user.suspend}', 'platform', NULL),
+  ('suspended',  pg_temp.id(112), '{}', 'platform', NULL);
+
+-- Act as this person. No such person is someone signed out, or a call between services.
+CREATE FUNCTION pg_temp.be(who text) RETURNS void LANGUAGE sql AS $$
+  SELECT set_config('forum.user_id', coalesce((SELECT id::text FROM person WHERE name = who), ''), true),
+         set_config('forum.grants', coalesce((SELECT jsonb_agg(jsonb_build_object('permission', g, 'scope_type', scope_type,
+           'scope_id', scope_id)) FROM person, unnest(perms) g WHERE name = who)::text, ''), true) $$;
+CREATE FUNCTION pg_temp.is_same(what text, got text, want text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  IF got IS DISTINCT FROM want THEN
+    RAISE EXCEPTION '%: got "%", wanted "%"', what, got, want;
+  END IF;
+END $$;
+-- ok, nothing (no row was changed), or why it was refused.
+CREATE FUNCTION pg_temp.try(who text, call text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE n int;
+BEGIN
+  PERFORM pg_temp.be(who);
+  EXECUTE call;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RETURN CASE WHEN n = 0 THEN 'nothing' ELSE 'ok' END;
+EXCEPTION
+  WHEN insufficient_privilege THEN
+    RETURN CASE WHEN sqlerrm ~ 'row-level security' THEN 'policy' WHEN sqlerrm ~ '^permission denied' THEN 'denied' ELSE sqlerrm END;
+  WHEN check_violation OR unique_violation OR foreign_key_violation THEN
+    RETURN coalesce(substring(sqlerrm FROM 'constraint "([^"]+)"$'), sqlerrm);
+END $$;
+-- Whom does this call work for?
+CREATE FUNCTION pg_temp.who_can(call text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE p record; r text; res text := '';
+BEGIN
+  FOR p IN SELECT name FROM person UNION ALL SELECT 'signed_out' ORDER BY 1 LOOP
+    BEGIN
+      r := pg_temp.try(p.name, call);
+      RAISE EXCEPTION 'undo' USING ERRCODE = 'ZZ001';
+    EXCEPTION WHEN SQLSTATE 'ZZ001' THEN
+      IF r = 'ok' THEN res := res || ' ' || p.name; END IF;
+    END;
+  END LOOP;
+  RETURN ltrim(res);
+END $$;
+-- A thread or reply of this person, as the application.
+CREATE FUNCTION pg_temp.thread(n int, who text, kind text, run int DEFAULT 11, more jsonb DEFAULT '{}') RETURNS text
+LANGUAGE sql AS $$ SELECT pg_temp.try(who, format(
+  'INSERT INTO thread (id, type, author_id, title, body, run_id, course_id, org_id, reason, target_thread_id, target_reply_id,
+                       infraction_id, audience, subject_type, subject_ref)
+   VALUES (%L, %L, %L, %L, %L, %L, %L, %L, %L, %L, %L, %L, %L, %L, %L)',
+  pg_temp.id(n), kind, (SELECT id FROM person WHERE name = who), 'Title ' || n, 'Body ' || n,
+  pg_temp.id(run), CASE WHEN run IS NOT NULL THEN pg_temp.id(run + 10) END,
+  CASE WHEN run IS NOT NULL THEN CASE WHEN run = 13 THEN pg_temp.id(33) ELSE pg_temp.id(31) END ELSE (more->>'org')::uuid END,
+  more->>'reason', more->>'thread', more->>'reply', more->>'infraction', coalesce(more->>'audience', '{}'),
+  more->>'subject_type', more->>'subject_ref')) $$;
+CREATE FUNCTION pg_temp.reply(n int, who text, thread int, internal boolean DEFAULT false) RETURNS text
+LANGUAGE sql AS $$ SELECT pg_temp.try(who, format('INSERT INTO reply (id, thread_id, author_id, body, internal) VALUES (%L, %L, %L, %L, %L)',
+  pg_temp.id(n), pg_temp.id(thread), (SELECT id FROM person WHERE name = who), 'Body ' || n, internal)) $$;
+CREATE FUNCTION pg_temp.set_status(who text, n int, status text, resolution text DEFAULT NULL) RETURNS text
+LANGUAGE sql AS $$ SELECT pg_temp.try(who, format('UPDATE thread SET status = %L, resolution = %L WHERE id = %L', status, resolution, pg_temp.id(n))) $$;

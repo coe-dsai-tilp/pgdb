@@ -8,7 +8,7 @@ As of 2026-12-27. Written so a new reader can pick up cold. Read
 The databases of the services of the platform, one folder per service. Core, with
 users, courses, Runs, roles and permissions, came here from `commons` on 2026-12-23
 (see HANDOVER). Content search is the other service here. The forum's
-database is a draft in `commons`.
+database is here too, and no service uses it yet.
 
 v0.1.0 put the search tables in Core's database. Since 2026-12-22 search has a
 database of its own (issue 2, pull request 3), and since 2026-12-23 a folder of
@@ -24,6 +24,7 @@ its own. Both are released since 1.0.0. How far apart the databases are hosted i
 | Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
 | Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
 | Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
+| Forum | `src/forum/`, `docs/forum/` | 6 migrations, written again from the draft in `commons`. Dump in `src/forum/schema.sql`. Checks pass |
 | Conduct | `docs/conduct*.md` | General, migrations |
 
 ## Search tables
@@ -109,6 +110,12 @@ Run on 2026-12-23:
   pass on it. Fourteen faults put in on purpose are caught.
 - By hand, on 18.2 with `rbac` applied: 8 workers at once move 2000 Runs, each of them
   once. Nothing calls `move_due_runs()` yet (api issue 12).
+
+- The forum, on 18.2 only: `OK: 6 migrations`, as an owner that is not a superuser. 58
+  faults put in on purpose are caught.
+- By hand, on 18.2: a reply sent while a moderator locks the thread is refused, and four
+  workers who take 2,000 messages at once each get different ones. For the speed on 60,000
+  threads, see `docs/forum/data-model.md`.
 
 What the search checks cover:
 
