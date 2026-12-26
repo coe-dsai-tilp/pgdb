@@ -65,5 +65,6 @@ First version. The tables and functions of content search, as a layer on Core's
 database: the index of each Run revision, the text units, the chunks with their
 vectors and keywords, and who may find what.
 
+[1.1.0]: https://github.com/coe-dsai-tilp/pgdb/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/coe-dsai-tilp/pgdb/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/coe-dsai-tilp/pgdb/releases/tag/v0.1.0
