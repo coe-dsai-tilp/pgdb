@@ -48,8 +48,7 @@ repository. Until all of this is done there are two copies.
    The rights of `commons_worker` on tables, the row-level policies, the forum's roles and
    the rules for grants are still in `rbac`. The policies need `commons.user_id` in every
    transaction, and the API sets it. With them on, all tests of the API pass since its
-   pull request 6, which needs `20261226233000`. Giving someone a role they already hold
-   still ends in a 500 there (api issue 10).
+   pull request 6, which needs `20261226233000`.
 4. **The infrastructure** builds an image with `src/migrations/` and
    `src/bootstrap/` of `commons`, and sets the folder in `infra/modules/maintenance`.
 5. **`commons`** still has its copy. What happens to it is for the instructor to
