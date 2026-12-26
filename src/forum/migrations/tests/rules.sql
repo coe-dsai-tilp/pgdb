@@ -23,7 +23,9 @@ SELECT pg_temp.is_same('new ' || n, r, want) FROM (VALUES
   (7, pg_temp.thread(210, 'bob', 'grievance', 11, '{"reason": "abuse"}'), 'thread_reason'),
   (8, pg_temp.thread(210, 'author', 'staff_note', 11), 'thread_audience'),
   (9, pg_temp.thread(210, 'bob', 'discussion', 11, jsonb_build_object('audience', '{' || pg_temp.id(101) || '}')), 'thread_audience'),
-  (10, pg_temp.thread(210, 'bob', 'grievance', 11, '{"subject_type": "user", "subject_ref": "me"}'), 'thread_subject_user')
+  (10, pg_temp.thread(210, 'bob', 'grievance', 11, '{"subject_type": "user", "subject_ref": "me"}'), 'thread_subject_user'),
+  (12, pg_temp.thread(210, 'author', 'staff_note', 11, jsonb_build_object('audience', '{' || pg_temp.id(104) || ',' || pg_temp.id(101) || '}',
+        'subject_type', 'user', 'subject_ref', pg_temp.id(101))), 'thread_audience_subject')
 ) v (n, r, want);
 SELECT pg_temp.is_same('columns that are not the caller''s', pg_temp.try('bob', format(
   'INSERT INTO thread (type, author_id, title, body, %s) VALUES (''grievance'', %L, ''t'', ''b'', DEFAULT)', c, pg_temp.id(102))), 'denied')
@@ -65,6 +67,12 @@ SELECT pg_temp.is_same('open again', (SELECT concat_ws(' ', status, num_nulls(re
 SELECT pg_temp.is_same('history', (SELECT string_agg(concat_ws(' ', action, detail->>'to', detail->>'resolution'), ', ' ORDER BY at)
   FROM thread_event WHERE thread_id = pg_temp.id(204)), 'create, status in_progress, assign ' || pg_temp.id(108) || ', status resolved Reissued, status open');
 
+-- Whom a report is about is neither invited to it nor assigned.
+SELECT pg_temp.is_same('about them ' || n, r, want) FROM (VALUES
+  (1, pg_temp.try('mod', format('UPDATE thread SET participants = %L WHERE id = %L', ARRAY[pg_temp.id(107), pg_temp.id(101)], pg_temp.id(202))), 'thread_excluded'),
+  (2, pg_temp.try('mod', format('UPDATE thread SET assignee_id = %L WHERE id = %L', pg_temp.id(101), pg_temp.id(202))), 'thread_excluded')
+) v (n, r, want);
+
 -- A discussion.
 SELECT pg_temp.is_same('step ' || n, r, want) FROM (VALUES
   (1, pg_temp.set_status('bob', 201, 'locked'), 'forbidden'),
@@ -74,6 +82,7 @@ SELECT pg_temp.is_same('step ' || n, r, want) FROM (VALUES
   (5, pg_temp.set_status('mod', 201, 'locked'), 'ok'),
   (6, pg_temp.try('bob', format('UPDATE thread SET body = ''x'' WHERE id = %L', pg_temp.id(201))), 'not-editable'),
   (7, pg_temp.reply(311, 'ann', 201), 'policy'),
+  (10, pg_temp.try('mod', format('UPDATE thread SET body = ''x'' WHERE id = %L', pg_temp.id(201))), 'forbidden'),
   (8, pg_temp.set_status('mod', 201, 'open'), 'ok'),
   (9, pg_temp.try('mod', format('UPDATE thread SET assignee_id = %L WHERE id = %L', pg_temp.id(104), pg_temp.id(201))), 'thread_worked')
 ) v (n, r, want);

@@ -83,8 +83,10 @@ CREATE TABLE public.thread (
     CONSTRAINT thread_appeal CHECK (((infraction_id IS NULL) OR (type = 'grievance'::text))),
     CONSTRAINT thread_audience CHECK (((type = 'staff_note'::text) = (audience <> '{}'::uuid[]))),
     CONSTRAINT thread_audience_check CHECK (((cardinality(audience) <= 50) AND (array_position(audience, NULL::uuid) IS NULL))),
+    CONSTRAINT thread_audience_subject CHECK (((type <> 'staff_note'::text) OR (subject_type IS DISTINCT FROM 'user'::text) OR (subject_ref <> ALL ((audience)::text[])))),
     CONSTRAINT thread_body_check CHECK (((char_length(body) >= 1) AND (char_length(body) <= 10000))),
     CONSTRAINT thread_closed CHECK (((status = ANY (ARRAY['resolved'::text, 'dismissed'::text, 'withdrawn'::text, 'removed'::text, 'closed'::text])) = (closed_at IS NOT NULL))),
+    CONSTRAINT thread_excluded CHECK (((excluded_id IS NULL) OR ((excluded_id <> ALL (participants)) AND (assignee_id IS DISTINCT FROM excluded_id)))),
     CONSTRAINT thread_meta_check CHECK ((jsonb_typeof(meta) = 'object'::text)),
     CONSTRAINT thread_participants_check CHECK (((cardinality(participants) <= 10) AND (array_position(participants, NULL::uuid) IS NULL))),
     CONSTRAINT thread_reason CHECK (((type = 'post_report'::text) = (reason IS NOT NULL))),
@@ -414,7 +416,7 @@ CREATE FUNCTION public.reply_after_insert() RETURNS trigger
 DECLARE
   t thread%ROWTYPE;
 BEGIN
-  SELECT * INTO t FROM thread WHERE id = NEW.thread_id FOR UPDATE;
+  SELECT * INTO t FROM thread WHERE id = NEW.thread_id FOR NO KEY UPDATE;
   IF t.status NOT IN ('open', 'in_progress') THEN
     RAISE EXCEPTION 'thread-closed' USING ERRCODE = '23514';
   END IF;
@@ -468,6 +470,8 @@ BEGIN
       RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
     ELSIF t.status <> 'open' OR OLD.status <> 'visible' OR NOT forum_in_edit_window(t.type, OLD.created_at) THEN
       RAISE EXCEPTION 'not-editable' USING ERRCODE = '23514';
+    ELSIF NOT forum_can_reply(t) THEN
+      RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
     END IF;
     NEW.edited_at := now();
   END IF;
@@ -655,6 +659,9 @@ BEGIN
       RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
     ELSIF OLD.status <> 'open' OR NOT forum_in_edit_window(OLD.type, OLD.created_at) THEN
       RAISE EXCEPTION 'not-editable' USING ERRCODE = '23514';
+    ELSIF NOT forum_can_create(OLD) THEN
+      -- They may no longer post, for example because they are suspended.
+      RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
     END IF;
     NEW.edited_at := now();
   END IF;
@@ -1368,10 +1375,11 @@ CREATE POLICY attachment_insert ON public.attachment FOR INSERT TO forum_app WIT
 CASE
     WHEN (reply_id IS NULL) THEN (EXISTS ( SELECT 1
        FROM public.thread t
-      WHERE ((t.id = attachment.thread_id) AND (t.author_id = public.forum_uid()))))
+      WHERE ((t.id = attachment.thread_id) AND (t.status = ANY (ARRAY['open'::text, 'in_progress'::text])) AND public.forum_can_create(t.*))))
     ELSE (EXISTS ( SELECT 1
-       FROM public.reply r
-      WHERE ((r.id = attachment.reply_id) AND (r.author_id = public.forum_uid()))))
+       FROM (public.reply r
+         JOIN public.thread t ON ((t.id = r.thread_id)))
+      WHERE ((r.id = attachment.reply_id) AND (r.author_id = public.forum_uid()) AND (r.status = 'visible'::text) AND public.forum_can_reply(t.*))))
 END));
 
 

@@ -86,7 +86,8 @@ CREATE POLICY reply_update ON reply FOR UPDATE TO forum_app
   USING (EXISTS (SELECT 1 FROM thread t WHERE t.id = reply.thread_id AND (
     reply.author_id = forum_uid() OR forum_is_handler(t))));
 
--- The file of an internal reply is internal too.
+-- The file of an internal reply is internal too. A file is added while the thread is open,
+-- by who wrote the post and may still write one.
 CREATE POLICY attachment_select ON attachment FOR SELECT TO forum_app
   USING (CASE WHEN reply_id IS NULL
          THEN EXISTS (SELECT 1 FROM thread t WHERE t.id = attachment.thread_id)
@@ -94,8 +95,10 @@ CREATE POLICY attachment_select ON attachment FOR SELECT TO forum_app
 CREATE POLICY attachment_insert ON attachment FOR INSERT TO forum_app
   WITH CHECK (uploaded_by = forum_uid() AND
     CASE WHEN reply_id IS NULL
-         THEN EXISTS (SELECT 1 FROM thread t WHERE t.id = attachment.thread_id AND t.author_id = forum_uid())
-         ELSE EXISTS (SELECT 1 FROM reply r WHERE r.id = attachment.reply_id AND r.author_id = forum_uid()) END);
+         THEN EXISTS (SELECT 1 FROM thread t WHERE t.id = attachment.thread_id
+                        AND t.status IN ('open', 'in_progress') AND forum_can_create(t))
+         ELSE EXISTS (SELECT 1 FROM reply r JOIN thread t ON t.id = r.thread_id WHERE r.id = attachment.reply_id
+                        AND r.author_id = forum_uid() AND r.status = 'visible' AND forum_can_reply(t)) END);
 
 CREATE POLICY reported_post_select ON reported_post FOR SELECT TO forum_app
   USING (EXISTS (SELECT 1 FROM thread t WHERE t.id = reported_post.report_id AND forum_is_handler(t)));

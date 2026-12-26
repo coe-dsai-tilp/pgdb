@@ -111,8 +111,8 @@ Run on 2026-12-23:
 - By hand, on 18.2 with `rbac` applied: 8 workers at once move 2000 Runs, each of them
   once. Nothing calls `move_due_runs()` yet (api issue 12).
 
-- The forum, on 18.2 only: `OK: 6 migrations`, as an owner that is not a superuser. 58
-  faults put in on purpose are caught.
+- The forum, on 18.2 only: `OK: 6 migrations`, as an owner that is not a superuser. 68
+  faults put in on purpose are caught. 50 replies at once to one thread are all saved.
 - By hand, on 18.2: a reply sent while a moderator locks the thread is refused, and four
   workers who take 2,000 messages at once each get different ones. For the speed on 60,000
   threads, see `docs/forum/data-model.md`.

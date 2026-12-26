@@ -46,7 +46,15 @@ A permission counts at its scope and below, so one on a Course covers its Runs. 
   opens it first)_.
 - Editing: a discussion and its replies while it is open. A note and its replies for 5
   minutes, by the clock of the database (`thread_type.edit_minutes`). Reports and
-  grievances never.
+  grievances never. The writer needs the permission to post there still, so who is
+  suspended or has left changes nothing.
+- Files: added by the writer of a thread or a visible reply, while the thread is open, and
+  with the same permission.
+- A suspended User has no permissions, and that is all the database knows of it. It lets
+  them go on with a grievance, but also withdraw or answer a report they filed. The service
+  refuses that.
+- Whom a report or grievance is about, or who recorded the infraction, cannot be invited to
+  it or assigned. Whom a note is about cannot be picked as a reader.
 - An infraction needs `infraction.record`. From a report it can only be about the writer of
   that post. It has one appeal at a time. Whoever handles the appeal may overturn it while
   the appeal is open.
@@ -81,9 +89,11 @@ deadlines, times, `excluded_id` and history are set by the database. Send no val
 | `23514` | `run-required` | This type needs a Run |
 | `23514` | `user-erased` | The User was erased |
 | `23514` | the name of a constraint | A value is missing or wrong, for example `thread_resolution`. Check these before writing |
+| `23514` | `thread_excluded` | This person cannot be invited or assigned, see above. Tell the handler |
+| `23514` | `thread_audience_subject` | The note is about one of the readers picked |
 | `23505` | `thread_one_appeal_idx` | The infraction has an appeal |
 | `42501` | `forbidden` | The caller sees it, but may not do this |
-| `42501` | another message | A policy refused a new row, for example a reply in a closed thread |
+| `42501` | another message | A policy refused a new row, for example a reply or a file in a closed thread |
 
 An update that changes no row means that the caller does not see it, or may not change it.
 
@@ -163,9 +173,8 @@ What is built for each is easy to change now, and harder once there is data.
 7. Whether erasure also removes text and files. It does not _(assumed)_.
 8. `POST /internal/notes`, for a rejected Run. Not built.
 
-Core's roles do not have these permissions yet: `post.read`, `grievance.handle`,
-`infraction.record`, `note.create` and `note.read`, nor the role `grievance_officer`. Until
-they do, the forum works for grievances only.
+The permissions and the role `grievance_officer` are in `rbac`, so its migrations have to be
+on Core's database.
 
 ## Checking a change
 
@@ -173,7 +182,7 @@ they do, the forum works for grievances only.
 src/forum/migrations/tests/run.sh
 ```
 
-It needs `initdb`, `pg_ctl`, `psql`, `pg_dump` and `dbmate` on `PATH`. To refresh the dump in
+It needs `initdb`, `pg_ctl`, `psql`, `pg_dump`, `pgbench` and `dbmate` on `PATH`. To refresh the dump in
 the same run, set `SCHEMA_FILE=$PWD/src/forum/schema.sql`.
 
 | File in `tests/` | Checks |
@@ -181,3 +190,4 @@ the same run, set `SCHEMA_FILE=$PWD/src/forum/schema.sql`.
 | `access.sql` | Twelve people, one for each role and scope: who sees, creates, answers and handles each thread. The complete list of rights |
 | `rules.sql` | Deadlines, allowed changes, the edit window, copies, history, and who is told what |
 | `worker.sql` | Retries, clean-up and erasure |
+| `replies.pgbench` | Many replies to one thread at the same moment |

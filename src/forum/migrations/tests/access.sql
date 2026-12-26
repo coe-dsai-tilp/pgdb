@@ -17,16 +17,19 @@ SELECT pg_temp.is_same('make ' || n, r, 'ok') FROM (VALUES
   (7, pg_temp.thread(205, 'bob', 'grievance', 11)),
   (8, pg_temp.thread(206, 'suspended', 'grievance', NULL)),
   (9, pg_temp.thread(207, 'bob', 'grievance', NULL, jsonb_build_object('org', pg_temp.id(31), 'subject_type', 'user', 'subject_ref', pg_temp.id(108)))),
-  (10, pg_temp.thread(208, 'author', 'staff_note', 11, jsonb_build_object('audience', '{' || pg_temp.id(104) || ',' || pg_temp.id(101) || '}',
+  (10, pg_temp.thread(208, 'author', 'staff_note', 11, jsonb_build_object('audience', '{' || pg_temp.id(104) || '}',
         'subject_type', 'user', 'subject_ref', pg_temp.id(101)))),
   (11, pg_temp.reply(303, 'officer', 205, true)),
   (12, pg_temp.reply(304, 'officer', 205)),
   (13, pg_temp.reply(305, 'mod', 208)),
-  (14, pg_temp.thread(209, 'officer', 'grievance', 11))
+  (14, pg_temp.thread(209, 'officer', 'grievance', 11)),
+  (15, pg_temp.thread(212, 'author', 'staff_note', 11, jsonb_build_object('audience', '{' || pg_temp.id(104) || '}',
+        'subject_type', 'user', 'subject_ref', pg_temp.id(111))))
 ) v (n, r);
 
 -- Who sees which thread. Ann wrote the post in 202 and is the subject of the note 208. The
--- moderator wrote the post in 203. The officer is the subject of 207.
+-- moderator wrote the post in 203. The officer is the subject of 207, and the admin, who
+-- has the oversight of notes, of 212.
 SELECT pg_temp.is_same('see ' || n, pg_temp.who_can(format('SELECT 1 FROM thread WHERE id = %L', pg_temp.id(n))), want) FROM (VALUES
   (201, 'ann author bob mod mod_course'),
   (202, 'bob mod mod_course'),
@@ -35,7 +38,8 @@ SELECT pg_temp.is_same('see ' || n, pg_temp.who_can(format('SELECT 1 FROM thread
   (205, 'bob officer officer_all'),
   (206, 'officer_all suspended'),
   (207, 'bob officer_all'),
-  (208, 'admin author mod')
+  (208, 'admin author mod'),
+  (212, 'author mod')
 ) v (n, want);
 
 -- Replies: 303 is internal.
@@ -109,6 +113,52 @@ SELECT pg_temp.is_same('a file on a reply of another thread', pg_temp.try('offic
   'INSERT INTO attachment (thread_id, reply_id, uploaded_by, name, content_type, size_bytes, storage_key, sha256)
    VALUES (%L, %L, forum_uid(), ''f'', ''text/plain'', 1, ''k2'', %L)', pg_temp.id(206), pg_temp.id(303), repeat('a', 64))), 'attachment_thread_id_reply_id_fkey');
 SELECT pg_temp.is_same('pass the scan', pg_temp.try('officer', 'UPDATE attachment SET scan_status = ''clean'''), 'denied');
+
+-- No file once the thread is closed or the reply hidden.
+CREATE FUNCTION pg_temp.file(who text, thread int, reply int DEFAULT NULL) RETURNS text LANGUAGE sql AS $$
+  SELECT pg_temp.try(who, format(
+  'INSERT INTO attachment (thread_id, reply_id, uploaded_by, name, content_type, size_bytes, storage_key, sha256)
+   VALUES (%L, %L, forum_uid(), ''f'', ''text/plain'', 1, gen_random_uuid(), %L)', pg_temp.id(thread), pg_temp.id(reply), repeat('a', 64))) $$;
+SELECT pg_temp.is_same('file ' || n, r, want) FROM (VALUES
+  (1, pg_temp.file('bob', 201), 'ok'),
+  (2, pg_temp.file('mod', 201, 302), 'ok'),
+  (3, pg_temp.file('ann', 201, 301), 'policy'),
+  (4, pg_temp.set_status('mod', 201, 'locked'), 'ok'),
+  (5, pg_temp.file('bob', 201), 'policy'),
+  (6, pg_temp.file('mod', 201, 302), 'policy'),
+  (7, pg_temp.set_status('mod', 201, 'open'), 'ok'),
+  (8, pg_temp.set_status('officer_all', 206, 'resolved', 'Done'), 'ok'),
+  (9, pg_temp.file('suspended', 206), 'policy'),
+  (10, pg_temp.set_status('officer_all', 206, 'open'), 'ok'),
+  (11, pg_temp.file('suspended', 206), 'ok')
+) v (n, r, want);
+
+-- Who is suspended has no permissions. They change none of their posts, and go on with
+-- their own grievance.
+SELECT pg_temp.is_same('before ' || n, r, 'ok') FROM (VALUES
+  (1, pg_temp.thread(220, 'cat', 'discussion', 12)), (2, pg_temp.reply(330, 'cat', 220)),
+  (3, pg_temp.try('cat', format('UPDATE thread SET body = ''x'' WHERE id = %L', pg_temp.id(220)))),
+  (4, pg_temp.try('author', format('UPDATE thread SET body = ''x'' WHERE id = %L', pg_temp.id(208))))
+) v (n, r);
+RESET ROLE;
+CREATE TEMP TABLE kept AS SELECT name, perms FROM person WHERE name IN ('cat', 'author');
+UPDATE person SET perms = '{}' WHERE name IN ('cat', 'author');
+SET LOCAL ROLE forum_app;
+SELECT pg_temp.is_same('suspended ' || n, r, want) FROM (VALUES
+  (1, pg_temp.try('cat', format('UPDATE thread SET body = ''y'' WHERE id = %L', pg_temp.id(220))), 'forbidden'),
+  (2, pg_temp.try('cat', format('UPDATE reply SET body = ''y'' WHERE id = %L', pg_temp.id(330))), 'forbidden'),
+  (3, pg_temp.file('cat', 220), 'policy'),
+  (4, pg_temp.file('cat', 220, 330), 'policy'),
+  (5, pg_temp.reply(331, 'cat', 220), 'policy'),
+  (6, pg_temp.try('author', format('UPDATE thread SET body = ''y'' WHERE id = %L', pg_temp.id(208))), 'forbidden'),
+  (7, pg_temp.thread(221, 'cat', 'grievance', 12), 'ok'),
+  (8, pg_temp.reply(332, 'cat', 221), 'ok'),
+  (9, pg_temp.file('cat', 221), 'ok'),
+  (10, pg_temp.file('cat', 221, 332), 'ok')
+) v (n, r, want);
+RESET ROLE;
+UPDATE person p SET perms = k.perms FROM kept k WHERE k.name = p.name;
+SET LOCAL ROLE forum_app;
 
 -- Infractions: Ann gets one for the reported reply.
 CREATE FUNCTION pg_temp.infraction(n int, who text, about int, report int, run int DEFAULT 11) RETURNS text LANGUAGE sql AS $$

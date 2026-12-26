@@ -68,6 +68,12 @@ CREATE TABLE thread (
     num_nonnulls(target_thread_id, target_reply_id) <= CASE WHEN type = 'post_report' THEN 1 ELSE 0 END),
   CONSTRAINT thread_appeal CHECK (infraction_id IS NULL OR type = 'grievance'),
   CONSTRAINT thread_audience CHECK ((type = 'staff_note') = (audience <> '{}')),
+  -- Whom a note is about cannot read it, so they are not picked either.
+  CONSTRAINT thread_audience_subject CHECK (
+    type <> 'staff_note' OR subject_type IS DISTINCT FROM 'user' OR subject_ref <> ALL (audience::text[])),
+  -- An invited or assigned person sees the thread, or is told about it.
+  CONSTRAINT thread_excluded CHECK (
+    excluded_id IS NULL OR (excluded_id <> ALL (participants) AND assignee_id IS DISTINCT FROM excluded_id)),
   CONSTRAINT thread_worked CHECK (
     type NOT IN ('discussion', 'staff_note') OR (participants = '{}' AND assignee_id IS NULL)),
   CONSTRAINT thread_resolution CHECK ((status IN ('resolved', 'dismissed')) = (resolution IS NOT NULL)),

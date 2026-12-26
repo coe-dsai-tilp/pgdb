@@ -112,6 +112,9 @@ BEGIN
       RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
     ELSIF OLD.status <> 'open' OR NOT forum_in_edit_window(OLD.type, OLD.created_at) THEN
       RAISE EXCEPTION 'not-editable' USING ERRCODE = '23514';
+    ELSIF NOT forum_can_create(OLD) THEN
+      -- They may no longer post, for example because they are suspended.
+      RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
     END IF;
     NEW.edited_at := now();
   END IF;
@@ -139,6 +142,8 @@ BEGIN
       RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
     ELSIF t.status <> 'open' OR OLD.status <> 'visible' OR NOT forum_in_edit_window(t.type, OLD.created_at) THEN
       RAISE EXCEPTION 'not-editable' USING ERRCODE = '23514';
+    ELSIF NOT forum_can_reply(t) THEN
+      RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
     END IF;
     NEW.edited_at := now();
   END IF;
@@ -251,13 +256,14 @@ CREATE TRIGGER thread_after_update AFTER UPDATE ON thread
   FOR EACH ROW EXECUTE FUNCTION thread_after_update();
 
 -- The policy has let the reply in. The thread may have been closed at the same moment, so
--- look again with the thread locked.
+-- look again with the thread locked. NO KEY, because the foreign key of each new reply
+-- already holds a key lock on the thread. With FOR UPDATE, replies at once deadlock.
 CREATE FUNCTION reply_after_insert() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   t thread%ROWTYPE;
 BEGIN
-  SELECT * INTO t FROM thread WHERE id = NEW.thread_id FOR UPDATE;
+  SELECT * INTO t FROM thread WHERE id = NEW.thread_id FOR NO KEY UPDATE;
   IF t.status NOT IN ('open', 'in_progress') THEN
     RAISE EXCEPTION 'thread-closed' USING ERRCODE = '23514';
   END IF;

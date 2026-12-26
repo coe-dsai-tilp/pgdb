@@ -41,4 +41,11 @@ for f in "$here"/*.sql; do
   psql -q -v ON_ERROR_STOP=1 -f "$f"
 done
 
+# Replies to one thread at the same moment. None may fail, for example in a deadlock.
+psql -q -v ON_ERROR_STOP=1 -c "INSERT INTO thread (id, type, run_id, course_id, org_id, author_id, title, body)
+  SELECT i, 'discussion', i, i, i, i, 't', 'b' FROM (SELECT '00000000-0000-0000-0000-000000000001'::uuid) v (i)"
+pgbench -n -c 10 -j 2 -t 5 -f "$here/replies.pgbench" >/dev/null
+saved=$(psql -Atc "SELECT count(*) FROM reply")
+[ "$saved" = 50 ] || { echo "of 50 replies at once, $saved were saved" >&2; exit 1; }
+
 echo "OK: $total migrations"
