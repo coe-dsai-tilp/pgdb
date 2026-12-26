@@ -47,8 +47,9 @@ repository. Until all of this is done there are two copies.
    folder they would run before it and fail.
    The rights of `commons_worker` on tables, the row-level policies, the forum's roles and
    the rules for grants are still in `rbac`. The policies need `commons.user_id` in every
-   transaction, and the API sets it. With them on, six tests of the API still fail. They
-   are listed in api pull request 5, and the cause is not known yet.
+   transaction, and the API sets it. With them on, all tests of the API pass since its
+   pull request 6, which needs `20261226233000`. Giving someone a role they already hold
+   still ends in a 500 there (api issue 10).
 4. **The infrastructure** builds an image with `src/migrations/` and
    `src/bootstrap/` of `commons`, and sets the folder in `infra/modules/maintenance`.
 5. **`commons`** still has its copy. What happens to it is for the instructor to
@@ -61,8 +62,8 @@ repository. Until all of this is done there are two copies.
 Also pending: Notices for every User. `docs/api.md` gives them to the Job
 `notice.fanout`, and there is no worker yet. With `rbac` on, the API cannot write them
 itself. Those for the learners of a Run belong to that Job too. Until it is there,
-`notify_run_learners()` writes them in the call. The Notices of the forum need a way in
-too.
+`notify_run_learners()` writes them in the call, and `notify_consent_change()` those for
+every User.
 
 Also pending: a constraint that an erased User has no `last_auth_time`, once the
 code that erases a User clears it.
@@ -84,17 +85,12 @@ Each of these belongs in `commons`, not here.
   decide who finds what, so the copy needs to be allowed there.
 - The Core call that gives the settings of several Runs at once,
   `GET /internal/runs/settings`, and search as a caller with its own service credential,
-  in `docs/api-internal.md`. Both are made in api pull request 5, which is not merged yet.
+  in `docs/api-internal.md`. The API has both since its pull request 5.
 - Search in the infrastructure plan (`infra/`).
 - The network paths from search to Core, to its database and to S3.
 - A way to hide one item at once, without a new revision. Today an item is
   hidden by a new revision that marks it `hidden`, or the whole Run is
   suspended.
-
-## Needed from the API
-
-- To complete a course through `complete_self()`. It does so in its pull request 5, which is
-  not merged yet. Until then, completing a course fails with `rbac` on.
 
 ## Pending in src/search/
 
