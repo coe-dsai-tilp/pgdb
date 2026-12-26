@@ -1,6 +1,6 @@
 # State summary
 
-As of 2026-12-26. Written so a new reader can pick up cold. Read
+As of 2026-12-27. Written so a new reader can pick up cold. Read
 [HANDOVER.md](HANDOVER.md) next.
 
 ## Project
@@ -12,7 +12,7 @@ database is a draft in `commons`.
 
 v0.1.0 put the search tables in Core's database. Since 2026-12-22 search has a
 database of its own (issue 2, pull request 3), and since 2026-12-23 a folder of
-its own. Both are released as 1.0.0. How far apart the databases are hosted is open
+its own. Both are released since 1.0.0. How far apart the databases are hosted is open
 (issue 4), and nothing here depends on it.
 
 ## What exists
@@ -96,7 +96,7 @@ Run on 2026-12-23:
   `rbac` (pull request 4) pass on it. Ten faults put in on purpose are caught.
 - By hand, on 18.7 with `rbac` applied: a copy of the API that calls `complete_self()`
   completes a course with the last lesson. Of 10 calls at once, one completes it. The
-  API itself does so in its pull request 5, which is not merged yet.
+  API itself does so since its pull request 5.
 - By hand, on 18: Core with `rbac`, the API, the search service, the indexer and the UI
   together, with the sample lessons and the real language model. The same question gave
   each person only the lessons they may open, and nothing while the API was down.

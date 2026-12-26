@@ -4,6 +4,21 @@ All notable changes to this repository. The format is
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versions follow
 [Semantic Versioning](https://semver.org/). The newest version is first.
 
+## [1.1.0] - 2026-12-27
+
+The API can read other Users and serve the forum while the row-level policies of
+`rbac` are on. One new migration in Core, and nothing changes in search.
+
+**Run the migrations before an API that has its pull request 6.** Without them, these
+calls of that API fail. A database made with 1.0.0 only needs `up`.
+
+### Added
+
+- Functions for the API, in `20261226233000`: `read_user()`, `lookup_users()` and
+  `find_user_by_email()` for reading other Users, `forum_display_names()` and
+  `notify_forum()` for the calls of the forum, and `notify_consent_change()` for a
+  changed privacy notice. They follow the rules the API already had.
+
 ## [1.0.0] - 2026-12-26
 
 The databases of Core and of content search, each in a folder of its own.
