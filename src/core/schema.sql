@@ -828,6 +828,27 @@ $$;
 
 
 --
+-- Name: refresh_is_minor(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.refresh_is_minor() RETURNS bigint
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+  WITH due AS (
+    SELECT u.id FROM app_user u
+     WHERE u.is_minor
+       AND u.date_of_birth <= ((now() AT TIME ZONE 'Asia/Kolkata')::date - interval '18 years')::date
+       FOR NO KEY UPDATE SKIP LOCKED
+  ), refreshed AS (
+    UPDATE app_user u SET is_minor = false FROM due WHERE u.id = due.id
+    RETURNING u.id
+  )
+  SELECT count(*) FROM refreshed;
+$$;
+
+
+--
 -- Name: resolve_user_at_sign_in(text, text, text, inet, text); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -4079,4 +4100,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261226140000'),
     ('20261226233000'),
     ('20261227010000'),
-    ('20261227120000');
+    ('20261227120000'),
+    ('20261227140000');

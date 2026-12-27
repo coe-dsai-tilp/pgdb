@@ -70,6 +70,10 @@ called regularly, a Run keeps its status when its dates come (api issue 12).
 Also pending: a constraint that an erased User has no `last_auth_time`, once the
 code that erases a User clears it.
 
+Also pending: a caller for `refresh_is_minor()`. The hourly job of the infrastructure in
+`commons` updates `app_user` itself, as the owner of the schema. With this function the
+worker of the API can do it (api issue 12).
+
 ## Needed from commons
 
 `commons` describes content search since 2026-12-22 (`docs/services-split.md`,

@@ -43,6 +43,7 @@ In [src/core/](../../src/core/):
 | `migrations/20261226233000_user_reads_and_service_calls` | Reading, looking up and finding other Users by the rules of `docs/api.md`, the Notice of a changed privacy notice, and the two calls of the forum |
 | `migrations/20261227010000_move_due_runs` | Moves the Runs whose dates have come to their next status, for the worker. Writes the audit events, and the Job for the repository of a Run that closed |
 | `migrations/20261227120000_owner_rights` | Lets the cleanup and the revision check see every row while the policies of `rbac` are on, and closes the audit partitions to the application, which reads `audit_event` |
+| `migrations/20261227140000_refresh_is_minor` | Refreshes `is_minor` of the Users who have turned 18, for the worker |
 | `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
 | `schema.sql` | Dump of the whole database |
 
@@ -54,8 +55,8 @@ a checksum of each file it applies, and stops if the file has changed.
 - Its roles are `commons_app` and `commons_worker`, not `core_app` and `core_worker`.
   The `rbac` repository and the infrastructure code use both names, and the `api`
   repository uses `commons_app`. `commons_worker` is for the background jobs.
-  It can call the permission functions, `move_due_runs()` and `cleanup_expired()`, and
-  has no rights on tables yet.
+  It can call the permission functions, `move_due_runs()`, `cleanup_expired()` and
+  `refresh_is_minor()`, and has no rights on tables yet.
 - Only `app_user`, `course` and `run` have `meta`. Adding it is pending in the `commons` handover.
 - Its checks need no pgvector.
 - The database needs UTF-8 and a locale other than `C`. In `C`, a display name in
