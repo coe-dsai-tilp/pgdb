@@ -146,7 +146,7 @@ BEGIN
     IF to_regclass('public.' || part) IS NULL THEN
       EXECUTE format('CREATE TABLE public.%I PARTITION OF public.audit_event FOR VALUES FROM (%L) TO (%L)',
                      part, month, month + interval '1 month');
-      EXECUTE format('REVOKE UPDATE, DELETE ON public.%I FROM commons_app', part);
+      EXECUTE format('REVOKE ALL ON public.%I FROM commons_app', part);
     END IF;
   END LOOP;
 END $$;
@@ -180,7 +180,8 @@ END $$;
 --
 
 CREATE FUNCTION public.cleanup_expired() RETURNS void
-    LANGUAGE sql
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
     AS $$
   DELETE FROM idempotency_key WHERE expires_at < now();
   DELETE FROM job WHERE status IN ('succeeded', 'failed') AND finished_at < now() - interval '30 days';
@@ -915,7 +916,8 @@ $$;
 --
 
 CREATE FUNCTION public.run_revisions_guard() RETURNS trigger
-    LANGUAGE plpgsql
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
     AS $$
 DECLARE
   old_len int := jsonb_array_length(OLD.revisions);
@@ -4076,4 +4078,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261225220000'),
     ('20261226140000'),
     ('20261226233000'),
-    ('20261227010000');
+    ('20261227010000'),
+    ('20261227120000');
