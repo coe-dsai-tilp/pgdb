@@ -20,7 +20,7 @@ its own. Both are released since 1.0.0. How far apart the databases are hosted i
 | Area | Where | State |
 |------|-------|-------|
 | Architecture | `docs/architecture.md` | How the services are kept apart, what they get from Core, hosting |
-| Core | `src/core/`, `docs/core/` | 28 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
+| Core | `src/core/`, `docs/core/` | 29 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
 | Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
 | Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
 | Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
@@ -108,9 +108,11 @@ Run on 2026-12-23:
 - Core with `20261227010000`, on 18.2: `OK: 27 migrations`, and the 61 checks of `rbac`
   pass on it. Fourteen faults put in on purpose are caught.
 - By hand, on 18.2 with `rbac` applied: 8 workers at once move 2000 Runs, each of them
-  once. Nothing calls `move_due_runs()` yet (api issue 12).
+  once. The worker of the API calls it since api pull request 13.
 - Core with `20261227120000`, on 18.7 and 16.16: all checks pass, also the 86 checks of
   `rbac` on its branch for rbac issue 6, and all tests of the API with both applied.
+- Core with `20261227130000`, on 18.7 and 16.16: the same checks and tests pass. By hand,
+  workers, staff and learners at once: nobody with access is removed, and no deadlock.
 
 What the search checks cover:
 
