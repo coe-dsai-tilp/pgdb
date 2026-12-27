@@ -196,6 +196,7 @@ SELECT pg_temp.is_same('change a name', pg_temp.who_can('UPDATE forum_user SET d
 SELECT pg_temp.is_same('read names, signed out', pg_temp.try('nobody', 'SELECT 1 FROM forum_user'), 'nothing');
 SELECT pg_temp.is_same('key', pg_temp.try('bob', format('INSERT INTO idempotency_key (user_id, key, request_sha256) VALUES (%L, %L, ''x'')', pg_temp.id(102), pg_temp.id(1))), 'ok');
 SELECT pg_temp.is_same('see the key', pg_temp.who_can('SELECT 1 FROM idempotency_key'), 'bob');
+SELECT pg_temp.is_same('free the key', pg_temp.who_can('DELETE FROM idempotency_key'), 'bob');
 SELECT pg_temp.is_same('read the outbox', pg_temp.try('admin', 'SELECT 1 FROM outbox'), 'denied');
 RESET ROLE;
 
@@ -206,8 +207,8 @@ SELECT pg_temp.is_same('rights of ' || r, (SELECT string_agg(c.relname || ' ' ||
    WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r' AND x.privs IS NOT NULL), want) FROM (VALUES
   ('forum_app', 'attachment SI*, forum_user SI*U*, idempotency_key SI*U*, infraction SI*U*, reply SI*U*, reported_post S, thread SI*U*, thread_event S, thread_type S'),
   ('forum_worker', 'attachment SU*, forum_user SI*U*, outbox SI*U*, thread S, thread_type S')) v (r, want);
-SELECT pg_temp.is_same('nobody deletes', (SELECT count(*)::text FROM pg_class c, unnest(ARRAY['forum_app', 'forum_worker']) r
-  WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r' AND has_table_privilege(r, c.oid, 'DELETE, TRUNCATE')), '0');
+SELECT pg_temp.is_same('who deletes', (SELECT string_agg(r || ' ' || c.relname, ', ') FROM pg_class c, unnest(ARRAY['forum_app', 'forum_worker']) r
+  WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r' AND has_table_privilege(r, c.oid, 'DELETE, TRUNCATE')), 'forum_app idempotency_key');
 SELECT pg_temp.is_same('tables without row-level security', (SELECT string_agg(relname, ' ' ORDER BY relname) FROM pg_class
   WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' AND NOT relrowsecurity), 'schema_migrations thread_type');
 SELECT pg_temp.is_same('the roles own nothing and pass no policy', (SELECT count(*)::text FROM pg_roles r

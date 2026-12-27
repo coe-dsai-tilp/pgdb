@@ -17,13 +17,19 @@ LANGUAGE sql SET search_path = pg_catalog, public, pg_temp AS $$
 $$;
 
 -- How it went. Without an error the message is sent. With one it is tried again, unless
--- p_give_up says that it is of no use, or this was the tenth time.
-CREATE FUNCTION forum_outbox_done(p_id uuid, p_error text DEFAULT NULL, p_give_up boolean DEFAULT false) RETURNS void
+-- p_give_up says that it is of no use, or this was the tenth time. Returns false if the
+-- message had ended before. A worker that was slow, so that another one took the message
+-- too, then rolls back what it wrote for it.
+CREATE FUNCTION forum_outbox_done(p_id uuid, p_error text DEFAULT NULL, p_give_up boolean DEFAULT false) RETURNS boolean
 LANGUAGE sql SET search_path = pg_catalog, public, pg_temp AS $$
-  UPDATE outbox SET last_error = p_error,
-         sent_at = CASE WHEN p_error IS NULL THEN now() END,
-         failed_at = CASE WHEN p_error IS NOT NULL AND (p_give_up OR attempts >= 10) THEN now() END
-   WHERE id = p_id AND sent_at IS NULL AND failed_at IS NULL
+  WITH done AS (
+    UPDATE outbox SET last_error = p_error,
+           sent_at = CASE WHEN p_error IS NULL THEN now() END,
+           failed_at = CASE WHEN p_error IS NOT NULL AND (p_give_up OR attempts >= 10) THEN now() END
+     WHERE id = p_id AND sent_at IS NULL AND failed_at IS NULL
+    RETURNING id
+  )
+  SELECT EXISTS (SELECT FROM done)
 $$;
 
 -- Deletes closed threads past the retention of their type, and puts their files in the

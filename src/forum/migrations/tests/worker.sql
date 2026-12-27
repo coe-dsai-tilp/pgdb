@@ -58,8 +58,10 @@ RESET ROLE;
 INSERT INTO outbox (id, kind, user_id) VALUES (pg_temp.id(1), 'thread.reply', pg_temp.id(101)), (pg_temp.id(2), 'thread.reply', pg_temp.id(101));
 SET LOCAL ROLE forum_worker;
 SELECT forum_outbox_take(10);
-SELECT forum_outbox_done(pg_temp.id(1)), forum_outbox_done(pg_temp.id(2), 'no such user', true);
-SELECT forum_outbox_done(pg_temp.id(1), 'late', true);
+SELECT pg_temp.is_same('done', concat_ws(' ', forum_outbox_done(pg_temp.id(1)), forum_outbox_done(pg_temp.id(2), 'no such user', true)), 't t');
+-- A second worker that had it too hears that it was late.
+SELECT pg_temp.is_same('late', concat_ws(' ', forum_outbox_done(pg_temp.id(1)), forum_outbox_done(pg_temp.id(1), 'late', true),
+  forum_outbox_done(pg_temp.id(2)), forum_outbox_done(pg_temp.id(3))), 'f f f f');
 SELECT pg_temp.is_same('sent, and of no use', (SELECT string_agg(concat_ws(' ', sent_at IS NOT NULL, failed_at IS NOT NULL, last_error), ', ' ORDER BY id)
   FROM outbox WHERE id IN (pg_temp.id(1), pg_temp.id(2))), 't f, f t no such user');
 

@@ -51,8 +51,9 @@ A permission counts at its scope and below, so one on a Course covers its Runs. 
 - Files: added by the writer of a thread or a visible reply, while the thread is open, and
   with the same permission.
 - A suspended User has no permissions, and that is all the database knows of it. It lets
-  them go on with a grievance, but also withdraw or answer a report they filed. The service
-  refuses that.
+  them go on with a grievance, but also withdraw or answer a report they filed. With notes
+  they can still answer, edit that answer, add a file to it, and close a note they wrote. The
+  service refuses all of that, and lets them go on with their grievances only.
 - Whom a report or grievance is about, or who recorded the infraction, cannot be invited to
   it or assigned. Whom a note is about cannot be picked as a reader.
 - An infraction needs `infraction.record`. From a report it can only be about the writer of
@@ -74,6 +75,9 @@ SELECT set_config('forum.user_id', '<user id>', true),
 service turns each into the form above. The names to ask for: `post.read`, `post.create`,
 `post.moderate`, `report.handle`, `run.write`, `content.read`, `grievance.handle`,
 `infraction.record`, `note.create`, `note.read`.
+
+**Idempotency keys** work as in Core. The service deletes the key of a request that failed,
+and one that is expired, so that it can be used again. It can delete only the caller's own.
 
 **Columns.** The application can write only those a caller may choose. The reference,
 deadlines, times, `excluded_id` and history are set by the database. Send no value for them.
@@ -119,7 +123,8 @@ one it is refused.
 It connects as a member of `forum_worker` and sets no caller.
 
 1. `SELECT * FROM forum_outbox_take(50)` gives messages that are due. Two workers never get
-   the same one.
+   the same one at the same time. After a minute a message comes back, also when the first
+   worker is still busy with it.
 2. A message with a `user_id` is one Notice: send `ref`, and the `id` of the row as the
    `Idempotency-Key`. One with `payload.permission` is for everyone who holds it at
    `run_id`, `course_id` and `org_id`, except `excluded_id`: add a row for each, and end
@@ -127,6 +132,8 @@ It connects as a member of `forum_worker` and sets no caller.
    `attachment.purge` has the `storage_key` of a file to delete.
 3. `SELECT forum_outbox_done(id)`, or `forum_outbox_done(id, 'what went wrong')`. A third
    value `true` says that trying again is of no use, for example because the User was erased.
+   If it returns `false`, another worker ended the message first: roll back. Otherwise
+   everyone in step 2 gets the same Notice twice.
 
 A message that failed, or that a worker lost, comes back after 1, 2, 4, ... minutes, at most
 6 hours. After the tenth time it gets `failed_at` and stays for someone to look at.

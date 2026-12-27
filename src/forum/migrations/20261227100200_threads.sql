@@ -227,7 +227,8 @@ CREATE INDEX outbox_user_idx          ON outbox (user_id) WHERE sent_at IS NULL;
 CREATE INDEX idempotency_key_expires_idx ON idempotency_key (expires_at);
 
 -- The application writes only the columns that a caller may choose. Triggers set the
--- rest. Nobody may delete: forum_cleanup() does, as the owner.
+-- rest. Nobody may delete: forum_cleanup() does, as the owner. Only the key of a request
+-- that failed or is expired is deleted by the application, so that it can be used again.
 GRANT SELECT ON thread, reply, attachment, reported_post, infraction, thread_event TO forum_app;
 GRANT INSERT (id, type, run_id, course_id, org_id, subject_type, subject_ref, author_id, title, body, reason,
               target_thread_id, target_reply_id, infraction_id, audience) ON thread TO forum_app;
@@ -235,7 +236,7 @@ GRANT UPDATE (title, body, status, resolution, assignee_id, participants) ON thr
 GRANT INSERT (id, thread_id, author_id, internal, body), UPDATE (body, status) ON reply TO forum_app;
 GRANT INSERT (id, thread_id, reply_id, uploaded_by, name, content_type, size_bytes, storage_key, sha256) ON attachment TO forum_app;
 GRANT INSERT (id, user_id, run_id, course_id, org_id, report_id, reason, body, recorded_by), UPDATE (status) ON infraction TO forum_app;
-GRANT SELECT, INSERT (user_id, key, request_sha256), UPDATE (response_status, response_headers, response_body)
+GRANT SELECT, INSERT (user_id, key, request_sha256), UPDATE (response_status, response_headers, response_body), DELETE
   ON idempotency_key TO forum_app;
 
 GRANT SELECT ON thread, attachment, outbox TO forum_worker;

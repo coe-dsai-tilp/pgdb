@@ -269,14 +269,18 @@ $$;
 -- Name: forum_outbox_done(uuid, text, boolean); Type: FUNCTION; Schema: public; Owner: -
 --
 
-CREATE FUNCTION public.forum_outbox_done(p_id uuid, p_error text DEFAULT NULL::text, p_give_up boolean DEFAULT false) RETURNS void
+CREATE FUNCTION public.forum_outbox_done(p_id uuid, p_error text DEFAULT NULL::text, p_give_up boolean DEFAULT false) RETURNS boolean
     LANGUAGE sql
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
     AS $$
-  UPDATE outbox SET last_error = p_error,
-         sent_at = CASE WHEN p_error IS NULL THEN now() END,
-         failed_at = CASE WHEN p_error IS NOT NULL AND (p_give_up OR attempts >= 10) THEN now() END
-   WHERE id = p_id AND sent_at IS NULL AND failed_at IS NULL
+  WITH done AS (
+    UPDATE outbox SET last_error = p_error,
+           sent_at = CASE WHEN p_error IS NULL THEN now() END,
+           failed_at = CASE WHEN p_error IS NOT NULL AND (p_give_up OR attempts >= 10) THEN now() END
+     WHERE id = p_id AND sent_at IS NULL AND failed_at IS NULL
+    RETURNING id
+  )
+  SELECT EXISTS (SELECT FROM done)
 $$;
 
 
