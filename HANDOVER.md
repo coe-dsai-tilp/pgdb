@@ -116,8 +116,7 @@ Each of these belongs in `commons`, not here.
 3. Whether old revisions should stay searchable for their learners.
 4. How far apart the databases are hosted (issue 4). See `docs/architecture.md`,
    "Hosting". Decide before real data goes in.
-5. The design of the forum's database, before its migrations come here from
-   `commons`.
+5. The open points of the forum's database, in `docs/forum/data-model.md`, "Not decided".
 6. Whether Core also tells search about changes, with the regular check as a
    backup.
 

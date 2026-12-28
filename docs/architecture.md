@@ -19,7 +19,7 @@ flowchart LR
         sapi --> sdb
         swork --> sdb
     end
-    subgraph forum ["Forum, a draft in commons"]
+    subgraph forum ["Forum, its database in this repository"]
         fapi[Forum service]
         fdb[(Forum database)]
         fapi --> fdb

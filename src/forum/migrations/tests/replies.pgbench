@@ -1,0 +1,6 @@
+-- One reply. Run by many at once, on the thread that run.sh makes.
+BEGIN;
+SELECT set_config('forum.user_id', '00000000-0000-0000-0000-000000000001', true);
+INSERT INTO reply (thread_id, author_id, body)
+VALUES ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000001', 'b');
+COMMIT;
