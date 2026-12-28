@@ -410,6 +410,37 @@ END $$;
 
 
 --
+-- Name: forum_permission_holders(text, uuid, uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.forum_permission_holders(p_permission text, p_run uuid, p_course uuid, p_org uuid) RETURNS TABLE(user_id uuid)
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+  IF core_uid() IS NOT NULL THEN
+    RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
+  ELSIF (p_permission IN ('report.handle', 'run.write', 'grievance.handle')) IS NOT TRUE THEN
+    RAISE EXCEPTION 'permission-not-allowed' USING ERRCODE = '22023';
+  END IF;
+  RETURN QUERY
+    SELECT DISTINCT g.user_id
+      FROM role_grant g
+      JOIN role r     ON r.id = g.role_id
+      JOIN app_user u ON u.id = g.user_id
+     WHERE u.status = 'active'
+       AND r.permissions ? p_permission
+       AND g.valid_from <= now()
+       AND (g.valid_to IS NULL OR g.valid_to > now())
+       AND (g.scope_type = 'platform'
+         OR (g.scope_type = 'run'    AND g.scope_id = p_run)
+         OR (g.scope_type = 'course' AND g.scope_id = p_course)
+         OR (g.scope_type = 'org'    AND g.scope_id = p_org))
+     ORDER BY g.user_id;
+END $$;
+
+
+--
 -- Name: grant_run_creator(uuid, inet, text); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -4156,4 +4187,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261226233000'),
     ('20261227010000'),
     ('20261227120000'),
-    ('20261227130000');
+    ('20261227130000'),
+    ('20261228150000');
