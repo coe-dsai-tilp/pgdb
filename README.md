@@ -10,7 +10,7 @@ authority. Where the two disagree, follow `commons`.
 |---------|-------|------|
 | Core | Users, courses, Runs, roles and permissions. Brought here from `commons`, which still has a copy | [docs/core/](docs/core/README.md) |
 | Content search | Built and checked here. The service and the indexer that use it are in [search](https://github.com/coe-dsai-tilp/search) | [docs/search/](docs/search/README.md) |
-| Forum | A draft, in `commons` (`src/forum/`, `docs/forum/`). Its migrations come here later | [commons](https://github.com/coe-dsai-tilp/commons/tree/develop/docs/forum) |
+| Forum | Built and checked here, from the draft in `commons`. No service uses it yet | [docs/forum/](docs/forum/data-model.md) |
 
 This repository holds schemas only. There is no application code here.
 

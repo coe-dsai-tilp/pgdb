@@ -8,7 +8,7 @@ As of 2026-12-27. Written so a new reader can pick up cold. Read
 The databases of the services of the platform, one folder per service. Core, with
 users, courses, Runs, roles and permissions, came here from `commons` on 2026-12-23
 (see HANDOVER). Content search is the other service here. The forum's
-database is a draft in `commons`.
+database is here too, and no service uses it yet.
 
 v0.1.0 put the search tables in Core's database. Since 2026-12-22 search has a
 database of its own (issue 2, pull request 3), and since 2026-12-23 a folder of
@@ -20,10 +20,11 @@ its own. Both are released since 1.0.0. How far apart the databases are hosted i
 | Area | Where | State |
 |------|-------|-------|
 | Architecture | `docs/architecture.md` | How the services are kept apart, what they get from Core, hosting |
-| Core | `src/core/`, `docs/core/` | 26 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
+| Core | `src/core/`, `docs/core/` | 29 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
 | Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
 | Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
 | Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
+| Forum | `src/forum/`, `docs/forum/` | 6 migrations, written again from the draft in `commons`. Dump in `src/forum/schema.sql`. Checks pass |
 | Conduct | `docs/conduct*.md` | General, migrations |
 
 ## Search tables
@@ -105,6 +106,20 @@ Run on 2026-12-23:
   `rbac` pass on it. Twelve faults put in on purpose are caught.
 - By hand, on 18.7 with `rbac` applied: all tests of a copy of the API that calls these
   functions pass. Without them, six fail (api pull request 5).
+- Core with `20261227010000`, on 18.2: `OK: 27 migrations`, and the 61 checks of `rbac`
+  pass on it. Fourteen faults put in on purpose are caught.
+- By hand, on 18.2 with `rbac` applied: 8 workers at once move 2000 Runs, each of them
+  once. The worker of the API calls it since api pull request 13.
+- Core with `20261227120000`, on 18.7 and 16.16: all checks pass, also the 86 checks of
+  `rbac` on its branch for rbac issue 6, and all tests of the API with both applied.
+- Core with `20261227130000`, on 18.7 and 16.16: the same checks and tests pass. By hand,
+  workers, staff and learners at once: nobody with access is removed, and no deadlock.
+
+- The forum, on 18.2 only: `OK: 6 migrations`, as an owner that is not a superuser. 68
+  faults put in on purpose are caught. 50 replies at once to one thread are all saved.
+- By hand, on 18.2: a reply sent while a moderator locks the thread is refused, and four
+  workers who take 2,000 messages at once each get different ones. For the speed on 60,000
+  threads, see `docs/forum/data-model.md`.
 
 What the search checks cover:
 

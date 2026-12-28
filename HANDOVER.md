@@ -48,8 +48,7 @@ repository. Until all of this is done there are two copies.
    The rights of `commons_worker` on tables, the row-level policies, the forum's roles and
    the rules for grants are still in `rbac`. The policies need `commons.user_id` in every
    transaction, and the API sets it. With them on, all tests of the API pass since its
-   pull request 6, which needs `20261226233000`. Giving someone a role they already hold
-   still ends in a 500 there (api issue 10).
+   pull request 6, which needs `20261226233000`.
 4. **The infrastructure** builds an image with `src/migrations/` and
    `src/bootstrap/` of `commons`, and sets the folder in `infra/modules/maintenance`.
 5. **`commons`** still has its copy. What happens to it is for the instructor to
@@ -64,6 +63,10 @@ Also pending: Notices for every User. `docs/api.md` gives them to the Job
 itself. Those for the learners of a Run belong to that Job too. Until it is there,
 `notify_run_learners()` writes them in the call, and `notify_consent_change()` those for
 every User.
+
+Also pending: the worker of the API (`cmd/worker`) calls `move_due_runs()`, but not yet
+`end_lapsed_enrolments()`. Until it does, a learner whose end date has passed stays
+`enrolled`. Their seat is free all the same, and they can be added again.
 
 Also pending: a constraint that an erased User has no `last_auth_time`, once the
 code that erases a User clears it.
@@ -113,8 +116,7 @@ Each of these belongs in `commons`, not here.
 3. Whether old revisions should stay searchable for their learners.
 4. How far apart the databases are hosted (issue 4). See `docs/architecture.md`,
    "Hosting". Decide before real data goes in.
-5. The design of the forum's database, before its migrations come here from
-   `commons`.
+5. The open points of the forum's database, in `docs/forum/data-model.md`, "Not decided".
 6. Whether Core also tells search about changes, with the regular check as a
    backup.
 
