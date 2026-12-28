@@ -34,10 +34,10 @@ A permission counts at its scope and below, so one on a Course covers its Runs. 
 | Type | Creates with | Handler | Also reads it | Replies, while it is open |
 |------|--------------|---------|---------------|---------------------------|
 | `discussion` | `post.create` | `post.moderate` | `post.read`. Hidden and removed: only its author and handlers | `post.create` or `post.moderate` |
-| `post_report` | `post.read` | `report.handle`, but never the writer of the post | Its author, invited people | All who see it |
+| `post_report` | `post.read` | `report.handle`, but never who filed it or the writer of the post | Its author, invited people | All who see it |
 | `content_report` | `content.read` | `run.write` | Its author, invited people | All who see it |
 | `grievance` | Anyone signed in, also when suspended | `grievance.handle`, but never who filed it, the User it is about, or who recorded the infraction | Its author, invited people | All who see it |
-| `staff_note` | `note.create` | Its author | The people its author picked. `note.read`, for oversight. Never the User it is about | Its author and the people picked |
+| `staff_note` | `note.create` | Its author, while in the team | The people its author picked, while in the team. `note.read`, for oversight. Never the User it is about | Its author and the people picked, while in the team |
 
 - Statuses: a discussion is `open`, `locked`, `hidden` or `removed`. A note is `open` or
   `closed`. The others go from `open` to `in_progress` to `resolved` or `dismissed`, which
@@ -50,14 +50,19 @@ A permission counts at its scope and below, so one on a Course covers its Runs. 
   suspended or has left changes nothing.
 - Files: added by the writer of a thread or a visible reply, while the thread is open, and
   with the same permission.
+- **In the team** of a note is who holds one of these where the note belongs: `note.create`,
+  `note.read`, `run.write`, `post.moderate`, `report.handle`, `grievance.handle` or
+  `infraction.record`. For a note without a Run one of them anywhere is enough, because the
+  forum cannot tell whose Run belongs to it _(assumed)_. Who leaves reads and writes nothing
+  there any more, also in a note they wrote. That note stays open, because only its author
+  closes it.
 - A suspended User has no permissions, and that is all the database knows of it. It lets
-  them go on with a grievance, but also withdraw or answer a report they filed. With notes
-  they can still answer, edit that answer, add a file to it, and close a note they wrote. The
-  service refuses all of that, and lets them go on with their grievances only.
+  them go on with a grievance, but also withdraw or answer a report they filed. The service
+  refuses that, and lets them go on with their grievances only.
 - Whom a report or grievance is about, or who recorded the infraction, cannot be invited to
-  it or assigned. Whom a note is about cannot be picked as a reader.
+  it or assigned. Who filed a report on a post, or a grievance, cannot be assigned. Whom a note is about cannot be picked as a reader.
 - An infraction needs `infraction.record`. From a report it can only be about the writer of
-  that post. It has one appeal at a time. Whoever handles the appeal may overturn it while
+  that post, and is not recorded by who filed the report. It has one appeal at a time. Whoever handles the appeal may overturn it while
   the appeal is open.
 - Only handlers read the history and `reported_post`.
 
@@ -94,6 +99,7 @@ deadlines, times, `excluded_id` and history are set by the database. Send no val
 | `23514` | `user-erased` | The User was erased |
 | `23514` | the name of a constraint | A value is missing or wrong, for example `thread_resolution`. Check these before writing |
 | `23514` | `thread_excluded` | This person cannot be invited or assigned, see above. Tell the handler |
+| `23514` | `thread_assignee_not_author` | Who filed it cannot be assigned |
 | `23514` | `thread_audience_subject` | The note is about one of the readers picked |
 | `23505` | `thread_one_appeal_idx` | The infraction has an appeal |
 | `42501` | `forbidden` | The caller sees it, but may not do this |
@@ -142,6 +148,8 @@ Hourly: `SELECT forum_cleanup();`. It deletes closed threads past the retention 
 type, sent messages after 30 days, and old idempotency keys. No type has a retention yet, so
 no thread is deleted.
 
+Who is invited to a report or grievance gets a message of the kind `thread.invited`.
+
 ## What changed from the draft
 
 Asked for in the review of the plan (api pull request 7):
@@ -175,7 +183,8 @@ What is built for each is easy to change now, and harder once there is data.
 3. Where files are stored. `storage_key` is only text here. Types and sizes are not checked.
 4. Whether reading a grievance, or a note for oversight, is logged. It is not.
 5. Whether the readers of a note are people or roles. People, at most 50 _(assumed)_. Someone
-   who joins a team later does not see its earlier notes.
+   who joins a team later does not see its earlier notes. Someone who left is still told
+   that there is a new reply, because the database does not know what others hold.
 6. Whether a wrong infraction can be taken back without an appeal. It cannot _(assumed)_.
 7. Whether erasure also removes text and files. It does not _(assumed)_.
 8. `POST /internal/notes`, for a rejected Run. Not built.

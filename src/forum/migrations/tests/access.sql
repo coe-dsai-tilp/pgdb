@@ -150,7 +150,7 @@ SELECT pg_temp.is_same('suspended ' || n, r, want) FROM (VALUES
   (3, pg_temp.file('cat', 220), 'policy'),
   (4, pg_temp.file('cat', 220, 330), 'policy'),
   (5, pg_temp.reply(331, 'cat', 220), 'policy'),
-  (6, pg_temp.try('author', format('UPDATE thread SET body = ''y'' WHERE id = %L', pg_temp.id(208))), 'forbidden'),
+  (6, pg_temp.try('author', format('UPDATE thread SET body = ''y'' WHERE id = %L', pg_temp.id(208))), 'nothing'),
   (7, pg_temp.thread(221, 'cat', 'grievance', 12), 'ok'),
   (8, pg_temp.reply(332, 'cat', 221), 'ok'),
   (9, pg_temp.file('cat', 221), 'ok'),

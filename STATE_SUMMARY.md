@@ -24,7 +24,7 @@ its own. Both are released since 1.0.0. How far apart the databases are hosted i
 | Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
 | Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
 | Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
-| Forum | `src/forum/`, `docs/forum/` | 6 migrations, written again from the draft in `commons`. Dump in `src/forum/schema.sql`. Checks pass |
+| Forum | `src/forum/`, `docs/forum/` | 7 migrations, written again from the draft in `commons`. Dump in `src/forum/schema.sql`. Checks pass |
 | Conduct | `docs/conduct*.md` | General, migrations |
 
 ## Search tables
