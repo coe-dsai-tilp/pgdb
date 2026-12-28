@@ -128,7 +128,8 @@ It connects as a member of `forum_worker` and sets no caller.
 2. A message with a `user_id` is one Notice: send `ref`, and the `id` of the row as the
    `Idempotency-Key`. One with `payload.permission` is for everyone who holds it at
    `run_id`, `course_id` and `org_id`, except `excluded_id`: add a row for each, and end
-   this one, in one transaction. Core has no call yet that lists them.
+   this one, in one transaction. Core lists them with
+   `forum_permission_holders()`. The API has no call for it yet.
    `attachment.purge` has the `storage_key` of a file to delete.
 3. `SELECT forum_outbox_done(id)`, or `forum_outbox_done(id, 'what went wrong')`. A third
    value `true` says that trying again is of no use, for example because the User was erased.

@@ -44,6 +44,7 @@ In [src/core/](../../src/core/):
 | `migrations/20261227010000_move_due_runs` | Moves the Runs whose dates have come to their next status, for the worker. Writes the audit events, and the Job for the repository of a Run that closed |
 | `migrations/20261227120000_owner_rights` | Lets the cleanup and the revision check see every row while the policies of `rbac` are on, and closes the audit partitions to the application, which reads `audit_event` |
 | `migrations/20261227130000_lapsed_enrolments` | Ends the Enrolment of a learner whose end date has passed, for the worker. From that date the seat is free, and the learner can be added or enrol again. Who completed the Run stays completed |
+| `migrations/20261228150000_forum_permission_holders` | Who handles a report or grievance at a place, so that the forum can tell them. The third call of the forum |
 | `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
 | `schema.sql` | Dump of the whole database |
 
