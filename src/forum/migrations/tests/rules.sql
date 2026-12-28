@@ -150,7 +150,7 @@ SELECT pg_temp.is_same('told about ' || n, (SELECT string_agg(o.what, ', ' ORDER
      WHERE ref = (SELECT ref FROM thread WHERE id = pg_temp.id(n) UNION ALL SELECT ref FROM infraction WHERE id = pg_temp.id(n))) o), want) FROM (VALUES
   (201, 'reply.status hidden ann, reply.status removed ann, thread.reply bob, thread.status locked bob, thread.status open bob'),
   (202, 'thread.created handlers report.handle'),
-  (204, 'thread.created bob, thread.created handlers grievance.handle, thread.reply author, thread.reply officer, '
+  (204, 'thread.created bob, thread.created handlers grievance.handle, thread.invited author, thread.reply author, thread.reply officer, '
         'thread.status in_progress bob, thread.status open bob, thread.status resolved bob'),
   (205, 'thread.created mod, thread.reply author'),
   (207, 'thread.created ann, thread.created handlers grievance.handle, thread.status resolved ann'),

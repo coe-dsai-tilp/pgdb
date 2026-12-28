@@ -81,6 +81,7 @@ CREATE TABLE public.thread (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT thread_appeal CHECK (((infraction_id IS NULL) OR (type = 'grievance'::text))),
+    CONSTRAINT thread_assignee_not_author CHECK (((type <> ALL (ARRAY['post_report'::text, 'grievance'::text])) OR (assignee_id IS DISTINCT FROM author_id))),
     CONSTRAINT thread_audience CHECK (((type = 'staff_note'::text) = (audience <> '{}'::uuid[]))),
     CONSTRAINT thread_audience_check CHECK (((cardinality(audience) <= 50) AND (array_position(audience, NULL::uuid) IS NULL))),
     CONSTRAINT thread_audience_subject CHECK (((type <> 'staff_note'::text) OR (subject_type IS DISTINCT FROM 'user'::text) OR (subject_ref <> ALL ((audience)::text[])))),
@@ -149,9 +150,9 @@ $$;
 CREATE FUNCTION public.forum_can_see(t public.thread) RETURNS boolean
     LANGUAGE sql STABLE
     AS $$
-  SELECT coalesce(forum_uid() IS NOT NULL AND (t.author_id = forum_uid() OR forum_is_handler(t) OR CASE t.type
+  SELECT coalesce(forum_uid() IS NOT NULL AND ((t.author_id = forum_uid() AND t.type <> 'staff_note') OR forum_is_handler(t) OR CASE t.type
     WHEN 'discussion' THEN t.status IN ('open', 'locked') AND forum_has('post.read', t.run_id, t.course_id, t.org_id)
-    WHEN 'staff_note' THEN (forum_uid() = ANY (t.audience) OR forum_has('note.read', t.run_id, t.course_id, t.org_id))
+    WHEN 'staff_note' THEN ((forum_uid() = ANY (t.audience) AND forum_is_staff(t)) OR forum_has('note.read', t.run_id, t.course_id, t.org_id))
                        AND (t.subject_type = 'user' AND t.subject_ref = forum_uid()::text) IS NOT TRUE
     ELSE forum_uid() = ANY (t.participants)
   END), false)
@@ -244,12 +245,31 @@ CREATE FUNCTION public.forum_is_handler(t public.thread) RETURNS boolean
     AS $$
   SELECT coalesce(forum_uid() IS DISTINCT FROM t.excluded_id AND CASE t.type
     WHEN 'discussion'     THEN forum_has('post.moderate', t.run_id, t.course_id, t.org_id)
-    WHEN 'post_report'    THEN forum_has('report.handle', t.run_id, t.course_id, t.org_id)
+    WHEN 'post_report'    THEN t.author_id <> forum_uid()
+                           AND forum_has('report.handle', t.run_id, t.course_id, t.org_id)
     WHEN 'content_report' THEN forum_has('run.write', t.run_id, t.course_id, t.org_id)
     WHEN 'grievance'      THEN t.author_id <> forum_uid()
                            AND forum_has('grievance.handle', t.run_id, t.course_id, t.org_id)
-    WHEN 'staff_note'     THEN t.author_id = forum_uid()
+    WHEN 'staff_note'     THEN t.author_id = forum_uid() AND forum_is_staff(t)
   END, false)
+$$;
+
+
+--
+-- Name: forum_is_staff(public.thread); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.forum_is_staff(t public.thread) RETURNS boolean
+    LANGUAGE sql STABLE
+    AS $$
+  SELECT EXISTS (
+    SELECT 1
+      FROM jsonb_to_recordset(
+             coalesce(nullif(current_setting('forum.grants', true), '')::jsonb, '[]'::jsonb)
+           ) AS g(permission text)
+     WHERE g.permission IN ('note.create', 'note.read', 'run.write', 'post.moderate', 'report.handle',
+                            'grievance.handle', 'infraction.record')
+       AND (t.run_id IS NULL OR forum_has(g.permission, t.run_id, t.course_id, t.org_id)))
 $$;
 
 
@@ -301,7 +321,7 @@ CREATE TABLE public.outbox (
     failed_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT outbox_ended_once CHECK ((num_nonnulls(sent_at, failed_at) <= 1)),
-    CONSTRAINT outbox_kind_check CHECK ((kind = ANY (ARRAY['thread.created'::text, 'thread.status'::text, 'thread.reply'::text, 'thread.assigned'::text, 'reply.status'::text, 'infraction.recorded'::text, 'infraction.overturned'::text, 'attachment.purge'::text])))
+    CONSTRAINT outbox_kind_check CHECK ((kind = ANY (ARRAY['thread.created'::text, 'thread.status'::text, 'thread.reply'::text, 'thread.assigned'::text, 'reply.status'::text, 'thread.invited'::text, 'infraction.recorded'::text, 'infraction.overturned'::text, 'attachment.purge'::text])))
 );
 
 
@@ -392,6 +412,8 @@ BEGIN
       SELECT * INTO report FROM thread WHERE id = NEW.report_id AND type = 'post_report';
       IF report.id IS NULL OR report.excluded_id <> NEW.user_id THEN
         RAISE EXCEPTION 'target-not-found' USING ERRCODE = '23514';
+      ELSIF report.author_id = NEW.recorded_by THEN
+        RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
       END IF;
       NEW.run_id := report.run_id;
       NEW.course_id := report.course_id;
@@ -556,6 +578,8 @@ BEGIN
   IF NEW.participants <> OLD.participants THEN
     INSERT INTO thread_event (thread_id, actor_id, action, detail)
     VALUES (NEW.id, forum_uid(), 'participants', jsonb_build_object('from', OLD.participants, 'to', NEW.participants));
+    PERFORM forum_tell('thread.invited', NEW.ref,
+      ARRAY(SELECT unnest(NEW.participants) EXCEPT SELECT unnest(OLD.participants)));
   END IF;
   RETURN NULL;
 END $$;
@@ -1614,4 +1638,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261227100200'),
     ('20261227100300'),
     ('20261227100400'),
-    ('20261227100500');
+    ('20261227100500'),
+    ('20261228160000');
