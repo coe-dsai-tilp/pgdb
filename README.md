@@ -46,8 +46,8 @@ dbmate --no-dump-schema up
 psql "$DATABASE_URL" -c '\dt search_*'
 ```
 
-You should see five tables: `search_run`, `search_index`, `search_item`,
-`search_unit` and `search_chunk`. The database user must own the database and be
+You should see six tables: `search_run`, `search_index`, `search_item`,
+`search_unit`, `search_chunk` and `search_passage`. The database user must own the database and be
 allowed to create roles. On an ordinary server only a superuser can create the
 `vector` extension, so for any other user an administrator runs
 `CREATE EXTENSION vector` first.

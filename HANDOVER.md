@@ -102,8 +102,10 @@ Each of these belongs in `commons`, not here.
   between.
 - A function to delete the indexes of old revisions. Today they are kept, and
   only the current revision is searched.
-- A way to search in one Run only. The two search functions have no parameter for it, so
-  the service filters afterwards, and may miss some results.
+- Make every index again that is older than `20261228235500`. It has no passages, so its
+  snippets are only the start of the chunk.
+- In a search of all Runs by vector, someone who may read only a few of many Runs may
+  get fewer results than there are. See `docs/search/data-model.md`, "Searching".
 - Search speed on real data, and whether the HNSW index is used then.
 - The list of `modality` values and the bucket of the unit files are assumed.
 

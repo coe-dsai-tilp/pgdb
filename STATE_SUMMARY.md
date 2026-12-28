@@ -1,6 +1,6 @@
 # State summary
 
-As of 2026-12-27. Written so a new reader can pick up cold. Read
+As of 2026-12-28. Written so a new reader can pick up cold. Read
 [HANDOVER.md](HANDOVER.md) next.
 
 ## Project
@@ -21,7 +21,7 @@ its own. Both are released since 1.0.0. How far apart the databases are hosted i
 |------|-------|-------|
 | Architecture | `docs/architecture.md` | How the services are kept apart, what they get from Core, hosting |
 | Core | `src/core/`, `docs/core/` | 30 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
-| Search migrations | `src/search/migrations/` | 5 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
+| Search migrations | `src/search/migrations/` | 6 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
 | Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
 | Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
 | Forum | `src/forum/`, `docs/forum/` | 7 migrations, written again from the draft in `commons`. Dump in `src/forum/schema.sql`. Checks pass |
@@ -36,6 +36,7 @@ its own. Both are released since 1.0.0. How far apart the databases are hosted i
 | `search_item` | The items of that revision, with their manifest flags and start |
 | `search_unit` | The text a model wrote from each part of an item, kept in S3 |
 | `search_chunk` | Chunks with their vector and keyword column. This is what search reads |
+| `search_passage` | The sentences of a chunk, each with its vector. Snippets come from here |
 
 ## Checks
 
@@ -121,6 +122,15 @@ Run on 2026-12-23:
   workers who take 2,000 messages at once each get different ones. For the speed on 60,000
   threads, see `docs/forum/data-model.md`.
 
+- Search with `20261228235500`, on 18.7 and 16.16, as an owner that is not a superuser. Run by
+  hand with `psql`, without `dbmate`: the 6 migrations applied, rolled back with nothing left,
+  and re-applied. Rolling back the last one gives the earlier schema and rights. The search
+  checks pass, and 29 faults put in on purpose are caught.
+- By hand, on both versions, with 50,000 made-up chunks and 160,000 passages in 250 Runs, and
+  a limit of 100: all Runs by vector took about 45 ms, one Run by vector about 7 ms, and a
+  keyword found in a third of the chunks 60 to 85 ms. In 40 Runs, the search in one Run gave
+  the same as a comparison with every chunk.
+
 What the search checks cover:
 
 - Who finds what, by vector and by keyword: signed out, on-boarded, learner,
@@ -131,6 +141,8 @@ What the search checks cover:
 - `search_app` can read no table. The worker cannot edit an item or a chunk. A
   login of another service can read no search table and call no search function.
 - The complete list of rights on the search tables and functions.
+- A search in one Run finds what better chunks of other Runs would hide, with the same
+  access rules. At most 3 chunks of an item. Snippets are the matching passage.
 
 Run on 2026-12-22, on PostgreSQL 18.0, and not repeated since:
 

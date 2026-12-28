@@ -144,6 +144,34 @@ SELECT pg_temp.eq('another org', pg_temp.found(pg_temp.g('{content.read}', 'org'
 SELECT pg_temp.eq('id of another kind', pg_temp.found(pg_temp.g('{content.read}', 'run', pg_temp.id('bb01'))), pg_temp.found());
 SELECT pg_temp.eq('unknown permission', pg_temp.found(pg_temp.g('{post.read}', 'platform')), pg_temp.found());
 
+-- In one Run the same rules hold: signed out, a learner, an author, a suspended
+-- Run and one search does not know. Permissions on another Run change nothing.
+CREATE FUNCTION pg_temp.found_in(n text, grants jsonb DEFAULT '[]') RETURNS text LANGUAGE plpgsql AS $$
+DECLARE v text; k text;
+BEGIN
+  PERFORM set_config('search.grants', grants::text, true);
+  SET LOCAL ROLE search_app;
+  SELECT coalesce(string_agg(item_id, ',' ORDER BY item_id), '') INTO v
+    FROM search_by_vector(array_fill(0.1::real, ARRAY[1024])::vector, 'm', '1', 100, pg_temp.id(n));
+  SELECT coalesce(string_agg(item_id, ',' ORDER BY item_id), '') INTO k
+    FROM search_by_keyword('learning rate', 'm', '1', 100, pg_temp.id(n));
+  RESET ROLE;
+  PERFORM set_config('search.grants', '', true);
+  IF v <> k THEN RAISE EXCEPTION 'in %: by vector %, by keyword %', n, v, k; END IF;
+  RETURN v;
+END $$;
+SELECT pg_temp.eq('signed out in a1', pg_temp.found_in('a1'), '1-teaser');
+SELECT pg_temp.eq('signed out in a2', pg_temp.found_in('a2'), '2-plain');
+SELECT pg_temp.eq('learner in a1', pg_temp.found_in('a1', pg_temp.g('{content.read_enrolled}', 'run', pg_temp.id('a1'))),
+  '1-plain,1-preview,1-teaser');
+SELECT pg_temp.eq('learner of a1 in a3', pg_temp.found_in('a3', pg_temp.g('{content.read_enrolled}', 'run', pg_temp.id('a1'))), '');
+SELECT pg_temp.eq('author in a1', pg_temp.found_in('a1', pg_temp.g('{run.write}', 'run', pg_temp.id('a1'))),
+  '1-hidden,1-later,1-plain,1-preview,1-teaser');
+SELECT pg_temp.eq('author of a1 in a2', pg_temp.found_in('a2', pg_temp.g('{run.write}', 'run', pg_temp.id('a1'))), '2-plain');
+SELECT pg_temp.eq('suspended a5', pg_temp.found_in('a5', pg_temp.g('{content.read,content.read_enrolled}', 'platform')), '');
+SELECT pg_temp.eq('takedown in a5', pg_temp.found_in('a5', pg_temp.g('{run.takedown}', 'platform')), '5-teaser');
+SELECT pg_temp.eq('unknown status, a9', pg_temp.found_in('a9'), '');
+
 -- Permissions that cannot be read stop the search. They never widen it.
 SELECT set_config('search.grants', '{not json', true);
 SELECT pg_temp.refused('22P02', $q$SELECT * FROM search_by_keyword('learning', 'm', '1')$q$, 'search_app');
@@ -170,11 +198,16 @@ BEGIN
     UPDATE search_index SET status = s, finished_at = CASE WHEN s = 'failed' THEN now() END
      WHERE run_id = pg_temp.id('a2');
     PERFORM pg_temp.eq('index ' || s, pg_temp.found(), '1-teaser,6-preview');
+    PERFORM pg_temp.eq('index in a2 ' || s, pg_temp.found_in('a2'), '');
   END LOOP;
   UPDATE search_index SET status = 'succeeded', finished_at = now() WHERE run_id = pg_temp.id('a2');
   ASSERT (SELECT count(*) FROM search_by_vector(array_fill(0.1::real, ARRAY[1024])::vector, 'other', '1')) = 0,
     'another model matched by vector';
   ASSERT (SELECT count(*) FROM search_by_keyword('learning', 'm', '2')) = 0, 'another model matched by keyword';
+  ASSERT (SELECT count(*) FROM search_by_vector(array_fill(0.1::real, ARRAY[1024])::vector, 'other', '1', 20, pg_temp.id('a2'))) = 0,
+    'another model matched by vector in one Run';
+  ASSERT (SELECT count(*) FROM search_by_keyword('learning', 'm', '2', 20, pg_temp.id('a2'))) = 0,
+    'another model matched by keyword in one Run';
   ASSERT (SELECT max(length(snippet)) FROM search_by_keyword('learning', 'm', '1')) = 200, 'snippet not capped';
   ASSERT (SELECT max(length(snippet)) FROM search_by_vector(array_fill(0.1::real, ARRAY[1024])::vector, 'm', '1')) = 200,
     'snippet not capped';
@@ -199,13 +232,14 @@ BEGIN
   ASSERT (SELECT string_agg(DISTINCT item_id, ',') FROM search_by_keyword('cheval', 'l', '1')) = '2-plain', 'french';
   ASSERT (SELECT string_agg(DISTINCT item_id, ',') FROM search_by_keyword('horse', 'l', '1')) = '6-preview', 'english';
   d := ARRAY(SELECT distance FROM search_by_vector(array_fill(0.1::real, ARRAY[1024])::vector, 'l', '1', 100));
-  ASSERT cardinality(d) = 60, 'vector search returned ' || cardinality(d);
+  -- 3 of each item.
+  ASSERT cardinality(d) = 6, 'vector search returned ' || cardinality(d);
   ASSERT d = ARRAY(SELECT x FROM unnest(d) x ORDER BY x), 'not in order';
 END $$;
 
 -- The API's role calls the two searches and nothing else.
 SELECT pg_temp.refused('42501', 'SELECT * FROM ' || t, 'search_app')
-  FROM unnest('{search_run,search_index,search_item,search_unit,search_chunk}'::text[]) t;
+  FROM unnest('{search_run,search_index,search_item,search_unit,search_chunk,search_passage}'::text[]) t;
 SELECT pg_temp.refused('42501', 'SELECT * FROM ' || f, 'search_app')
   FROM unnest('{search_grants(),search_run_access(),search_readable_items()}'::text[]) f;
 SELECT pg_temp.refused('42501',
@@ -221,7 +255,7 @@ SELECT pg_temp.refused('23514', $q$UPDATE search_chunk SET chunk_text = 'x'$q$);
 -- A login of another service, when the services share one server, reads nothing.
 CREATE ROLE other_service;
 SELECT pg_temp.refused('42501', 'SELECT * FROM ' || t, 'other_service')
-  FROM unnest('{search_run,search_index,search_item,search_unit,search_chunk,search_grants(),search_run_access(),search_readable_items()}'::text[]) t;
+  FROM unnest('{search_run,search_index,search_item,search_unit,search_chunk,search_passage,search_grants(),search_run_access(),search_readable_items()}'::text[]) t;
 SELECT pg_temp.refused('42501', $q$SELECT * FROM search_by_keyword('learning', 'm', '1')$q$, 'other_service');
 SELECT pg_temp.refused('42501', $q$SELECT * FROM search_by_vector(array_fill(0.1::real, ARRAY[1024])::vector, 'm', '1')$q$, 'other_service');
 SELECT pg_temp.refused('42501',
@@ -246,7 +280,7 @@ SELECT pg_temp.eq('rights', (SELECT string_agg(x, ' ' ORDER BY x COLLATE "C") FR
     FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a LEFT JOIN pg_roles r ON r.oid = a.grantee
    WHERE p.pronamespace = 'public'::regnamespace AND p.proname LIKE 'search\_%' AND a.grantee <> p.proowner) s),
   'search_by_keyword:search_app search_by_vector:search_app search_chunk:search_worker:DEL,INS,SEL search_index:search_worker:DEL,INS,SEL,UPD '
-  'search_item:search_worker:DEL,INS,SEL search_run:search_worker:SEL search_run_put:search_worker search_unit:search_worker:DEL,INS,SEL,UPD');
+  'search_item:search_worker:DEL,INS,SEL search_passage:search_worker:DEL,INS,SEL search_run:search_worker:SEL search_run_put:search_worker search_unit:search_worker:DEL,INS,SEL,UPD');
 DO $$ BEGIN
   ASSERT NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attacl IS NOT NULL AND attrelid IN
     (SELECT oid FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relname LIKE 'search\_%')), 'a column has rights of its own';
@@ -278,6 +312,162 @@ SELECT pg_temp.eq('learner before the start', pg_temp.found_n(pg_temp.g('{conten
 SELECT pg_temp.eq('auditor before the start', pg_temp.found_n(pg_temp.g('{preview.read}', 'platform')), 'd1,d1-early,d3,d5');
 SELECT pg_temp.eq('approver', pg_temp.found_n(pg_temp.g('{run.approve}', 'run', pg_temp.id('d2'))), 'd1,d1-early,d2,d3,d5');
 SELECT set_config('search.grants', '', true);
+
+-- One Run or all, places per item, and snippets. pg_temp.v(a) is the vector at a
+-- degrees from the query pg_temp.v(0), so a smaller angle is a better match.
+CREATE FUNCTION pg_temp.v(a double precision) RETURNS vector LANGUAGE sql IMMUTABLE AS
+  $$ SELECT (ARRAY[cosd(a), sind(a)] || array_fill(0::double precision, ARRAY[1022]))::vector $$;
+-- b1 is a big Run and b2 a small one. b1 has one long item with the 30 best chunks
+-- by both searches, and 110 items of 4 chunks, all better than those of b2. b3 and
+-- b4 are for the snippets, and b4 is French.
+SELECT pg_temp.run(r, 'running', 'open', 'all', NULL, 1) FROM unnest('{b1,b2,b3,b4}'::text[]) r;
+SET LOCAL ROLE search_worker;
+INSERT INTO search_index (id, run_id, rev_no, embedding_model_id, embedding_model_version, ts_config, status, finished_at)
+SELECT pg_temp.id(r), pg_temp.id(r), 1, CASE WHEN r IN ('b1', 'b2') THEN 'p' ELSE 's' END, '1',
+       (CASE r WHEN 'b4' THEN 'french' ELSE 'english' END)::regconfig, 'succeeded', now()
+  FROM unnest('{b1,b2,b3,b4}'::text[]) r;
+CREATE TEMP TABLE piece (run text, item text, no int, angle double precision, body text);
+INSERT INTO piece
+SELECT 'b1', 'long', n, n * 0.1, repeat('alpha ', 9) FROM generate_series(1, 30) n
+UNION ALL SELECT 'b1', 'i' || lpad(l::text, 3, '0'), k, 4 + l * 0.4 + k * 0.05, repeat('alpha ', 5)
+  FROM generate_series(1, 110) l, generate_series(1, 4) k
+UNION ALL SELECT 'b2', 's1', n, 60 + n, 'alpha' FROM generate_series(1, 5) n
+UNION ALL VALUES ('b2', 's2', 1, 70, 'alpha'), ('b2', 's3', 1, 75, 'alpha'),
+  ('b3', 'w1', 1, 1, 'Nothing much here. The gradient shows the slope. Descent uses a gradient and a learning rate. A learning rate is for gradient descent.'),
+  ('b3', 'w2', 1, 2, 'Rates of gradient change. ' || repeat('Old text without passages. ', 20)),
+  ('b4', 'w3', 1, 3, 'Les chats dorment. Les chevaux mangent.');
+INSERT INTO search_item (run_id, rev_no, item_id, kind) SELECT DISTINCT pg_temp.id(run), 1, item, 'pdf' FROM piece;
+INSERT INTO search_unit (search_item_id, unit_no, modality, anchor, s3_key, generated_by)
+SELECT id, 0, 'pdf', '{}', 'x', '{}' FROM search_item WHERE run_id IN (SELECT pg_temp.id(run) FROM piece);
+INSERT INTO search_chunk (search_index_id, run_id, rev_no, search_item_id, search_unit_id, chunk_no, chunk_kind,
+                          anchor, chunk_text, ts_config, embedding)
+SELECT x.id, x.run_id, 1, i.id, u.id, p.no, 'chunk', '{}', p.body, x.ts_config, pg_temp.v(p.angle)
+  FROM piece p JOIN search_index x ON x.id = pg_temp.id(p.run)
+  JOIN search_item i ON i.run_id = x.run_id AND i.item_id = p.item
+  JOIN search_unit u ON u.search_item_id = i.id;
+-- By vector the passages of w1 are nearest in the order 1, 3, 2, 0. By keyword 2
+-- and 3 have the same words, and 4 only repeats one.
+INSERT INTO search_passage (search_chunk_id, passage_no, passage_text, embedding)
+SELECT c.id, p.no, p.body, pg_temp.v(p.angle)
+  FROM (VALUES ('w1', 0, 'Nothing much here.', 90), ('w1', 1, 'The gradient shows the slope.', 10),
+               ('w1', 2, 'Descent uses a gradient and a learning rate.', 30),
+               ('w1', 3, 'A learning rate is for gradient descent.', 20), ('w1', 4, 'Rate, rate, rate and rate.', 80),
+               ('w3', 0, 'Les chats dorment.', 5), ('w3', 1, 'Les chevaux mangent.', 40)) AS p (item, no, body, angle)
+  JOIN search_item i ON i.item_id = p.item
+  JOIN search_chunk c ON c.search_item_id = i.id;
+RESET ROLE;
+
+-- Item ids in the order found, or snippets, by one of the two searches as the API.
+CREATE FUNCTION pg_temp.hits(how text, model text, lim int, run text DEFAULT NULL, q text DEFAULT 'alpha', col text DEFAULT 'item_id')
+RETURNS text[] LANGUAGE plpgsql AS $$
+DECLARE r text[];
+BEGIN
+  SET LOCAL ROLE search_app;
+  IF how = 'vector' THEN
+    EXECUTE format('SELECT array_agg(%I::text) FROM search_by_vector($1, $2, $3, $4, $5)', col)
+      INTO r USING pg_temp.v(0), model, '1', lim, pg_temp.id(run);
+  ELSE
+    EXECUTE format('SELECT array_agg(%I::text) FROM search_by_keyword($1, $2, $3, $4, $5)', col)
+      INTO r USING q, model, '1', lim, pg_temp.id(run);
+  END IF;
+  RESET ROLE;
+  RETURN coalesce(r, '{}');
+END $$;
+
+DO $$
+DECLARE how text; lim int; r text[]; d double precision[]; n bigint;
+BEGIN
+  FOREACH how IN ARRAY '{vector,keyword}'::text[] LOOP
+    -- More than 100 chunks of b1 are better, and none of them hides b2.
+    FOREACH lim IN ARRAY '{10,100}'::int[] LOOP
+      r := pg_temp.hits(how, 'p', lim, 'b2');
+      PERFORM pg_temp.eq(how || ' in b2', (SELECT string_agg(x, ',' ORDER BY x) FROM unnest(r) x), 's1,s1,s1,s2,s3');
+    END LOOP;
+    ASSERT cardinality(pg_temp.hits(how, 'p', 2, 'b2')) = 2, how || ': the limit does not count in one Run';
+    ASSERT pg_temp.hits(how, 'p', 10, 'b9') = '{}', how || ': an unknown Run matched';
+    -- The long item takes 3 places, and other items the rest.
+    r := pg_temp.hits(how, 'p', 10);
+    PERFORM pg_temp.eq(how || ' first', r[1:3]::text, '{long,long,long}');
+    ASSERT cardinality(r) = 10 AND NOT 'long' = ANY (r[4:]), how || ' in all Runs: ' || r::text;
+    r := pg_temp.hits(how, 'p', 1000);
+    ASSERT cardinality(r) = 300, how || ' is not capped at 300: ' || cardinality(r);
+    ASSERT (SELECT max(c) FROM (SELECT count(*) AS c FROM unnest(r) x GROUP BY x) z) = 3, how || ': not 3 per item';
+  END LOOP;
+  -- The best 3 are kept, best first.
+  PERFORM pg_temp.eq('best of s1', (SELECT string_agg(round(acosd(1 - x::numeric::double precision))::text, ',' ORDER BY o)
+    FROM unnest(pg_temp.hits('vector', 'p', 10, 'b2', col => 'distance')) WITH ORDINALITY AS t(x, o)), '61,62,63,70,75');
+  PERFORM pg_temp.eq('vector order', pg_temp.hits('vector', 'p', 12)::text,
+    '{long,long,long,i001,i001,i001,i002,i002,i002,i003,i003,i003}');
+  d := ARRAY(SELECT distance FROM search_by_vector(pg_temp.v(0), 'p', '1', 300));
+  ASSERT d = ARRAY(SELECT x FROM unnest(d) x ORDER BY x), 'vector search is not in order';
+  -- Equal ranks come in a fixed order.
+  ASSERT (SELECT array_agg(chunk_id ORDER BY o) = array_agg(chunk_id ORDER BY rank DESC, chunk_id)
+            FROM search_by_keyword('alpha', 'p', '1', 300) WITH ORDINALITY AS t(chunk_id, run_id, rev_no, item_id, anchor, snippet, rank, o)),
+    'keyword search is not in a fixed order';
+  -- 4 arguments, as before, search all Runs.
+  ASSERT ARRAY(SELECT chunk_id FROM search_by_vector(pg_temp.v(0), 'p', '1', 50))
+       = ARRAY(SELECT chunk_id FROM search_by_vector(pg_temp.v(0), 'p', '1', 50, NULL)), '4 arguments by vector';
+  ASSERT ARRAY(SELECT chunk_id FROM search_by_keyword('alpha', 'p', '1', 50))
+       = ARRAY(SELECT chunk_id FROM search_by_keyword('alpha', 'p', '1', 50, NULL)), '4 arguments by keyword';
+
+  -- One Run never uses the HNSW index, even when the planner is pushed to it. All
+  -- Runs do. The plans are made again, because an earlier one may be kept.
+  SET LOCAL plan_cache_mode = force_custom_plan;
+  SET LOCAL enable_seqscan = off;
+  SET LOCAL enable_bitmapscan = off;
+  SET LOCAL enable_sort = off;
+  n := pg_stat_get_xact_numscans('search_chunk_embedding_idx'::regclass);
+  PERFORM pg_temp.hits('vector', 'p', 10, 'b2');
+  ASSERT pg_stat_get_xact_numscans('search_chunk_embedding_idx'::regclass) = n, 'one Run was searched with the HNSW index';
+  PERFORM pg_temp.hits('vector', 'p', 10);
+  ASSERT pg_stat_get_xact_numscans('search_chunk_embedding_idx'::regclass) > n, 'all Runs were searched without the HNSW index';
+  RESET plan_cache_mode;
+  RESET enable_seqscan;
+  RESET enable_bitmapscan;
+  RESET enable_sort;
+END $$;
+
+-- Snippets. The order found is w1, w2, w3 by vector.
+SELECT pg_temp.eq('snippets by vector', pg_temp.hits('vector', 's', 10, col => 'snippet')::text,
+  ARRAY['The gradient shows the slope.', left('Rates of gradient change. ' || repeat('Old text without passages. ', 20), 200),
+        'Les chats dorment.']::text);
+SELECT pg_temp.eq('snippet for ' || q, (pg_temp.hits('keyword', 's', 10, run, q, 'snippet'))[1], want)
+  FROM (VALUES
+    -- The most words, and the first of two equal ones.
+    ('b3', 'gradient descent rate', 'Descent uses a gradient and a learning rate.'),
+    ('b3', 'slopes', 'The gradient shows the slope.'),
+    -- A repeated word counts once.
+    ('b3', 'learning rate', 'Descent uses a gradient and a learning rate.'),
+    ('b3', 'zebra or slope', 'The gradient shows the slope.'),
+    -- A word after a minus does not count.
+    ('b3', 'learn -"much nothing"', 'Descent uses a gradient and a learning rate.'),
+    -- In the language of the chunk: "cheval" is found as "chevaux".
+    ('b4', 'cheval', 'Les chevaux mangent.')) AS t (run, q, want);
+-- A chunk without passages gives its start.
+SELECT pg_temp.eq('no passages', (pg_temp.hits('keyword', 's', 10, 'b3', 'old', 'snippet'))[1],
+  left('Rates of gradient change. ' || repeat('Old text without passages. ', 20), 200));
+-- Quotes, slashes and signs in a query are only text.
+SELECT pg_temp.hits('keyword', 's', 10, NULL, q, 'snippet')
+  FROM unnest(ARRAY['', '-rate', 'the', $q$o'reilly's '' c:\temp\x "a:b" & ! | ( ) <-> foo:* rate$q$, 'http://a.b/c?d=''e'' -f or -g']) q;
+
+-- The constraints of a passage. 200 characters are not 200 bytes.
+SET LOCAL ROLE search_worker;
+INSERT INTO search_passage (search_chunk_id, passage_no, passage_text, embedding)
+SELECT id, 5, repeat(chr(233), 200), embedding FROM search_chunk WHERE run_id = pg_temp.id('b4');
+RESET ROLE;
+SELECT pg_temp.refused(code, format('INSERT INTO search_passage (search_chunk_id, passage_no, passage_text, embedding)
+    SELECT %s, %s, %L, embedding FROM search_chunk WHERE run_id = pg_temp.id(''b4'')', chunk, no, body), 'search_worker')
+  FROM (VALUES ('23514', 'id', 6, repeat('x', 201)), ('23514', 'id', 6, ''), ('23514', 'id', -1, 'x'),
+               ('23505', 'id', 0, 'x'), ('23503', 'gen_random_uuid()', 6, 'x')) AS t (code, chunk, no, body);
+SELECT pg_temp.refused('42501', $q$UPDATE search_passage SET passage_text = 'x'$q$, 'search_worker');
+SELECT pg_temp.refused('23514', $q$UPDATE search_passage SET passage_text = 'x'$q$);
+-- Deleted with the chunk, and with the index.
+SET LOCAL ROLE search_worker;
+DELETE FROM search_chunk WHERE run_id = pg_temp.id('b4');
+DO $$ BEGIN ASSERT (SELECT count(*) FROM search_passage) = 5, 'passages left after their chunk'; END $$;
+DELETE FROM search_index WHERE run_id = pg_temp.id('b3');
+DO $$ BEGIN ASSERT (SELECT count(*) FROM search_passage) = 0, 'passages left after their index'; END $$;
+RESET ROLE;
 
 -- Constraints.
 SELECT pg_temp.refused('23503', $q$INSERT INTO search_index (run_id, rev_no, embedding_model_id, embedding_model_version)
