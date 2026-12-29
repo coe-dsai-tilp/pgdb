@@ -27,6 +27,7 @@ it as it is.
 | `20261222180200_search_index` | `search_index` and `search_item` |
 | `20261222180300_search_chunks` | pgvector, `search_unit`, `search_chunk` and their indexes |
 | `20261222180400_search_access` | Who may read what, and the two search functions |
+| `20261228235500_search_passages` | `search_passage`, and the two search functions again: one Run only, at most 3 chunks of an item, and snippets that show the match |
 
 ## Checking a change
 

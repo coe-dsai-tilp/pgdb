@@ -10,7 +10,7 @@ authority. Where the two disagree, follow `commons`.
 |---------|-------|------|
 | Core | Users, courses, Runs, roles and permissions. Brought here from `commons`, which still has a copy | [docs/core/](docs/core/README.md) |
 | Content search | Built and checked here. The service and the indexer that use it are in [search](https://github.com/coe-dsai-tilp/search) | [docs/search/](docs/search/README.md) |
-| Forum | A draft, in `commons` (`src/forum/`, `docs/forum/`). Its migrations come here later | [commons](https://github.com/coe-dsai-tilp/commons/tree/develop/docs/forum) |
+| Forum | Built and checked here, from the draft in `commons`. No service uses it yet | [docs/forum/](docs/forum/data-model.md) |
 
 This repository holds schemas only. There is no application code here.
 
@@ -46,8 +46,8 @@ dbmate --no-dump-schema up
 psql "$DATABASE_URL" -c '\dt search_*'
 ```
 
-You should see five tables: `search_run`, `search_index`, `search_item`,
-`search_unit` and `search_chunk`. The database user must own the database and be
+You should see six tables: `search_run`, `search_index`, `search_item`,
+`search_unit`, `search_chunk` and `search_passage`. The database user must own the database and be
 allowed to create roles. On an ordinary server only a superuser can create the
 `vector` extension, so for any other user an administrator runs
 `CREATE EXTENSION vector` first.

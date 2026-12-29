@@ -54,6 +54,7 @@ in `search_run` and the Core call that fills it are not in `commons` yet, see
 | Searchable unit (SU) | Text a model wrote from one part of an item | `search_unit` |
 | Anchor | The place in the item that a unit or chunk came from, as JSON | `anchor` columns |
 | Chunk | A piece of a unit, small enough to embed, with its vector. Also called a VSU | `search_chunk` |
+| Passage | One sentence of a chunk, or a piece of a long one, with its own vector. Shown as the snippet | `search_passage` |
 | Summary | One chunk that stands for a whole item, for broad queries | `search_chunk` |
 
 Examples of an anchor: `{"page_start": 12, "page_end": 13}`, `{"slide": 4}`,
@@ -72,6 +73,7 @@ erDiagram
     search_index ||--o{ search_chunk : holds
     search_item ||--o{ search_chunk : "is found by"
     search_unit |o--o{ search_chunk : "is cut into"
+    search_chunk ||--o{ search_passage : "has sentences"
 
     search_run {
         uuid run_id PK "Core's id"
@@ -131,6 +133,13 @@ erDiagram
         text chunk_text
         regconfig ts_config FK
         tsvector tsv
+        vector embedding
+    }
+    search_passage {
+        uuid id PK
+        uuid search_chunk_id FK
+        int passage_no
+        text passage_text
         vector embedding
     }
 ```
@@ -201,14 +210,32 @@ the rows never change.
 |-------|----------|
 | `search_chunk_embedding_idx` | Vector search, by cosine distance (HNSW) |
 | `search_chunk_tsv_idx` | Keyword search (GIN) |
-| `search_chunk_item_idx` | The access filter, by item |
+| `search_chunk_item_idx` | Deleting an item |
+
+A search in one Run reads its chunks through the unique key that starts with
+`search_index_id`.
+
+### search_passage
+
+- The sentences of a chunk, in order, from `passage_no` 0. A sentence of more
+  than 200 characters is cut into pieces. A summary has none.
+- `embedding` is made by the same model as the chunk's, from the passage alone.
+- Passages are used for snippets only. They do not change what is found or its
+  order.
+- The vectors have no index, because only the passages of one chunk are compared
+  at a time.
+- A passage is never changed. It takes about 6 KB, nearly all of it the vector,
+  so with 8 passages per chunk this is the largest table.
+- An index made before this table came (`20261228235500`) has no passages. Its
+  snippets are the start of the chunk. To get snippets that show the match, make
+  the index again.
 
 ### Deletes
 
 The search tables are derived data, so the data model says they are erased with
-their parent: deleting an index deletes its chunks, and deleting an item
-deletes its units and chunks. A `search_run` row cannot be deleted while search
-data points to it.
+their parent: deleting an index deletes its chunks, deleting an item deletes its
+units and chunks, and deleting a chunk deletes its passages. A `search_run` row
+cannot be deleted while search data points to it.
 
 ## Who finds what
 
@@ -251,6 +278,9 @@ SELECT * FROM search_by_vector($2::vector, 'model-id', 'model-version', 20);
 
 -- By keyword, for exact terms such as names, codes and formulas.
 SELECT * FROM search_by_keyword('learning rate', 'model-id', 'model-version', 20);
+
+-- In one Run only. Both functions take its id last.
+SELECT * FROM search_by_keyword('learning rate', 'model-id', 'model-version', 20, $3);
 COMMIT;
 ```
 
@@ -265,11 +295,25 @@ puts it in this form first. Set it with `true`, for the transaction only.
 Otherwise a pooled connection would keep one caller's permissions for the next.
 
 Each function returns the chunk, the Run and its revision, the item id, the
-anchor and a snippet, best first. The application merges the two lists, for
-example by reciprocal rank fusion, and groups the results by item.
-When `search_by_vector` uses the HNSW index, it scans iteratively (pgvector 0.8),
-so that the filter leaves it less often short of results. `search_by_keyword` reads the query in each
-language in use, and matches a chunk only in its own.
+anchor and a snippet, best first. Equal results always come in the same order. The
+application merges the two lists, for example by reciprocal rank fusion, and
+groups the results by item.
+
+- **At most 3 chunks of one item**, the best ones, so that a long lesson does not
+  fill the list. The limit counts what is left, and is never more than 300.
+- **One Run.** Without the last argument, all Runs are searched. With it, only that
+  Run, and the access rules still apply. Every chunk of the Run is compared, so the
+  answer is exact.
+- **All Runs, by vector.** The function first takes 10 times the limit from the HNSW
+  index, and then keeps 3 per item. If one item has more good chunks than that, fewer
+  items are found. The index scans iteratively (pgvector 0.8), but it stops after
+  20,000 chunks. So a caller who may read only a small part of all Runs can still get
+  fewer results than there are.
+- **By keyword**, the query is read in each language in use, and matches a chunk only
+  in its own. The answer is exact.
+- **The snippet** is one passage of the chunk. By vector it is the passage nearest to
+  the query. By keyword it is the one with the most different words of the query, or
+  the first of equal ones. A chunk without passages gives its first 200 characters.
 
 ### What the search service must do
 
@@ -297,7 +341,8 @@ Done by a worker, outside this repository:
    the language.
 3. Insert `search_item` rows from the revision's manifest.
 4. Write each unit to S3 and insert `search_unit` rows.
-5. Insert the chunks with their vectors, in the index's language.
+5. Insert the chunks with their vectors, in the index's language. Insert the passages
+   of each chunk that is not a summary, with their vectors.
 6. Set the index to `succeeded`, with `finished_at`. Search sees it from then.
 
 When a Run gets a new current revision, it has no results until that revision is
