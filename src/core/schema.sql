@@ -1,7 +1,7 @@
 \restrict dbmate
 
--- Dumped from database version 18.7
--- Dumped by pg_dump version 18.7
+-- Dumped from database version 18.0
+-- Dumped by pg_dump version 18.0
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -362,6 +362,33 @@ END $$;
 
 
 --
+-- Name: fail_job(uuid, integer, jsonb, boolean); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.fail_job(p_job uuid, p_attempt integer, p_problem jsonb, p_again boolean DEFAULT false) RETURNS text
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  after text;
+BEGIN
+  IF jsonb_typeof(p_problem) IS DISTINCT FROM 'object' THEN
+    RAISE EXCEPTION 'problem-not-an-object' USING ERRCODE = '22023';
+  END IF;
+  UPDATE job j
+     SET status      = CASE WHEN p_again AND j.attempts < 3 THEN 'queued' ELSE 'failed' END,
+         finished_at = CASE WHEN p_again AND j.attempts < 3 THEN NULL ELSE now() END,
+         problem     = CASE WHEN p_again AND j.attempts < 3 THEN NULL ELSE p_problem END
+   WHERE j.id = p_job AND j.attempts = p_attempt AND j.status = 'processing'
+  RETURNING j.status INTO after;
+  IF after IS NULL THEN
+    RAISE EXCEPTION 'job-not-yours' USING ERRCODE = '55000';
+  END IF;
+  RETURN after;
+END $$;
+
+
+--
 -- Name: find_user_by_email(text); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -376,6 +403,24 @@ BEGIN
   END IF;
   RETURN QUERY SELECT u.id, u.legal_name FROM app_user u
                 WHERE lower(u.email) = lower(p_email) AND u.status <> 'erased';
+END $$;
+
+
+--
+-- Name: finish_job(uuid, integer, jsonb, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.finish_job(p_job uuid, p_attempt integer, p_result jsonb, p_warnings jsonb DEFAULT '[]'::jsonb) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+  UPDATE job j SET status = 'succeeded', finished_at = now(), result = p_result,
+                   problem = NULL, warnings = coalesce(p_warnings, '[]')
+   WHERE j.id = p_job AND j.attempts = p_attempt AND j.status = 'processing';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'job-not-yours' USING ERRCODE = '55000';
+  END IF;
 END $$;
 
 
@@ -533,6 +578,21 @@ BEGIN
     END IF;
   END IF;
   RETURN NEW;
+END $$;
+
+
+--
+-- Name: keep_job(uuid, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.keep_job(p_job uuid, p_attempt integer) RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+  UPDATE job j SET status = 'processing'
+   WHERE j.id = p_job AND j.attempts = p_attempt AND j.status = 'processing';
+  RETURN FOUND;
 END $$;
 
 
@@ -956,6 +1016,38 @@ $$;
 
 
 --
+-- Name: requeue_lost_jobs(jsonb, interval); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.requeue_lost_jobs(p_problem jsonb, p_silent interval DEFAULT '00:05:00'::interval) RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  n int;
+BEGIN
+  IF jsonb_typeof(p_problem) IS DISTINCT FROM 'object' THEN
+    RAISE EXCEPTION 'problem-not-an-object' USING ERRCODE = '22023';
+  END IF;
+  IF p_silent IS NULL OR p_silent < interval '1 minute' THEN
+    RAISE EXCEPTION 'silence-too-short' USING ERRCODE = '22023';
+  END IF;
+  WITH lost AS (
+    SELECT q.id FROM job q
+     WHERE q.status = 'processing' AND q.updated_at < now() - p_silent
+       FOR UPDATE SKIP LOCKED
+  )
+  UPDATE job j
+     SET status      = CASE WHEN j.attempts < 3 THEN 'queued' ELSE 'failed' END,
+         finished_at = CASE WHEN j.attempts < 3 THEN NULL ELSE now() END,
+         problem     = CASE WHEN j.attempts < 3 THEN NULL ELSE p_problem END
+    FROM lost WHERE j.id = lost.id;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RETURN n;
+END $$;
+
+
+--
 -- Name: resolve_user_at_sign_in(text, text, text, inet, text); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1116,6 +1208,28 @@ BEGIN
   NEW.updated_at := now();
   RETURN NEW;
 END $$;
+
+
+--
+-- Name: take_job(text[]); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.take_job(p_kinds text[]) RETURNS TABLE(id uuid, kind text, created_by uuid, run_id uuid, course_id uuid, upload_id uuid, params jsonb, attempts integer)
+    LANGUAGE sql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+  UPDATE job j
+     SET status = 'processing', attempts = j.attempts + 1, started_at = now()
+   WHERE j.id = (SELECT q.id FROM job q
+                  WHERE q.status = 'queued'
+                    AND q.kind = ANY (p_kinds)
+                    AND (q.started_at IS NULL
+                         OR q.started_at <= now() - make_interval(mins => q.attempts))
+                  ORDER BY q.created_at, q.id
+                  LIMIT 1
+                    FOR UPDATE SKIP LOCKED)
+  RETURNING j.id, j.kind, j.created_by, j.run_id, j.course_id, j.upload_id, j.params, j.attempts
+$$;
 
 
 --
@@ -2967,6 +3081,13 @@ CREATE INDEX job_created_by_idx ON public.job USING btree (created_by);
 
 
 --
+-- Name: job_processing_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX job_processing_idx ON public.job USING btree (updated_at) WHERE (status = 'processing'::text);
+
+
+--
 -- Name: job_queued_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4210,4 +4331,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261227120000'),
     ('20261227130000'),
     ('20261227140000'),
-    ('20261228150000');
+    ('20261228150000'),
+    ('20261230180000');

@@ -46,6 +46,7 @@ In [src/core/](../../src/core/):
 | `migrations/20261227130000_lapsed_enrolments` | Ends the Enrolment of a learner whose end date has passed, for the worker. From that date the seat is free, and the learner can be added or enrol again. Who completed the Run stays completed |
 | `migrations/20261227140000_refresh_is_minor` | Refreshes `is_minor` of the Users who have turned 18, for the worker |
 | `migrations/20261228150000_forum_permission_holders` | Who handles a report or grievance at a place, so that the forum can tell them. The third call of the forum |
+| `migrations/20261230180000_job_queue` | The worker takes queued Jobs, says that it is still at them, and ends them. A Job that failed for a passing reason, or whose worker went silent, is tried at most three times |
 | `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
 | `schema.sql` | Dump of the whole database |
 
@@ -58,11 +59,31 @@ a checksum of each file it applies, and stops if the file has changed.
   The `rbac` repository and the infrastructure code use both names, and the `api`
   repository uses `commons_app`. `commons_worker` is for the background jobs.
   It can call the permission functions, `move_due_runs()`, `end_lapsed_enrolments()`,
-  `cleanup_expired()` and `refresh_is_minor()`, and has no rights on tables yet.
+  `cleanup_expired()`, `refresh_is_minor()` and the functions of the Job queue, and has
+  no rights on tables yet.
 - Only `app_user`, `course` and `run` have `meta`. Adding it is pending in the `commons` handover.
 - Its checks need no pgvector.
 - The database needs UTF-8 and a locale other than `C`. In `C`, a display name in
   Hindi has no letters, and is refused.
+
+## The Job queue
+
+The API writes a `job` row, and a worker takes it with these functions:
+
+| Function | What it does |
+|----------|--------------|
+| `take_job(kinds)` | Takes the oldest Job that is due, of the kinds this worker can do. Two workers never get the same one |
+| `keep_job(job, attempt)` | Says that the worker is still at it, at least every few minutes. `false` means that it must stop |
+| `finish_job(job, attempt, result, warnings)` | The work is done. Call it in the transaction that saves the work, so that both or neither are there |
+| `fail_job(job, attempt, problem, again)` | The try failed. With `again`, the Job is due once more after 1 minute, then after 2 |
+| `requeue_lost_jobs(problem, silent)` | Gives up on workers that have been silent, by default for 5 minutes |
+
+`attempt` is the number that `take_job()` returned. A worker that was given up cannot end
+a Job that another one has taken since. After the third try a Job is `failed`.
+
+`docs/api.md` in `commons` sends the Jobs through SQS as well. This does not need it: a
+worker asks the database, which has the truth about each Job. A queue in front can be
+added later without changing these functions _(assumed)_.
 
 ## Set up and check
 
