@@ -46,7 +46,8 @@ In [src/core/](../../src/core/):
 | `migrations/20261227130000_lapsed_enrolments` | Ends the Enrolment of a learner whose end date has passed, for the worker. From that date the seat is free, and the learner can be added or enrol again. Who completed the Run stays completed |
 | `migrations/20261227140000_refresh_is_minor` | Refreshes `is_minor` of the Users who have turned 18, for the worker |
 | `migrations/20261228150000_forum_permission_holders` | Who handles a report or grievance at a place, so that the forum can tell them. The third call of the forum |
-| `migrations/20261230180000_job_queue` | The worker takes queued Jobs, says that it is still at them, and ends them. A Job that failed for a passing reason, or whose worker went silent, is tried at most three times |
+| `migrations/20261230180000_forum_staff_permission_holders` | The forum can ask who holds any of the seven staff permissions, for the warnings on staff notes |
+| `migrations/20261230190000_job_queue` | The worker takes queued Jobs, says that it is still at them, and ends them. A Job that failed for a passing reason, or whose worker went silent, is tried at most three times |
 | `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
 | `schema.sql` | Dump of the whole database |
 

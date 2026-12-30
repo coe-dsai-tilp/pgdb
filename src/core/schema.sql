@@ -466,7 +466,10 @@ CREATE FUNCTION public.forum_permission_holders(p_permission text, p_run uuid, p
 BEGIN
   IF core_uid() IS NOT NULL THEN
     RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
-  ELSIF (p_permission IN ('report.handle', 'run.write', 'grievance.handle')) IS NOT TRUE THEN
+  ELSIF (p_permission IN (
+    'report.handle', 'run.write', 'grievance.handle',
+    'note.create', 'note.read', 'post.moderate', 'infraction.record'
+  )) IS NOT TRUE THEN
     RAISE EXCEPTION 'permission-not-allowed' USING ERRCODE = '22023';
   END IF;
   RETURN QUERY
@@ -4338,4 +4341,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261227130000'),
     ('20261227140000'),
     ('20261228150000'),
-    ('20261230180000');
+    ('20261230180000'),
+    ('20261230190000');
