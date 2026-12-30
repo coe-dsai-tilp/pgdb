@@ -357,25 +357,46 @@ SELECT c.id, p.no, p.body, pg_temp.v(p.angle)
   JOIN search_chunk c ON c.search_item_id = i.id;
 RESET ROLE;
 
+-- b5 has one item, and its best chunks were written last. b6 is made by the same
+-- model in another version.
+SELECT pg_temp.run(r, 'running', 'open', 'all', NULL, 1) FROM unnest('{b5,b6}'::text[]) r;
+INSERT INTO search_index (id, run_id, rev_no, embedding_model_id, embedding_model_version, status, finished_at)
+VALUES (pg_temp.id('b5'), pg_temp.id('b5'), 1, 't', '1', 'succeeded', now()),
+       (pg_temp.id('b6'), pg_temp.id('b6'), 1, 't', '2', 'succeeded', now());
+INSERT INTO search_item (run_id, rev_no, item_id, kind)
+VALUES (pg_temp.id('b5'), 1, 't1', 'pdf'), (pg_temp.id('b6'), 1, 'other', 'pdf');
+INSERT INTO search_unit (search_item_id, unit_no, modality, anchor, s3_key, generated_by)
+SELECT id, 0, 'pdf', '{}', 'x', '{}' FROM search_item WHERE run_id IN (pg_temp.id('b5'), pg_temp.id('b6'));
+INSERT INTO search_chunk (id, search_index_id, run_id, rev_no, search_item_id, search_unit_id, chunk_no, chunk_kind,
+                          anchor, chunk_text, embedding)
+SELECT pg_temp.id('cc' || n), i.run_id, i.run_id, 1, i.id, u.id, n, 'chunk', '{}'::jsonb,
+       rtrim(repeat('alpha ', n)), pg_temp.v(17 - n)
+  FROM search_item i JOIN search_unit u ON u.search_item_id = i.id, generate_series(1, 6) n
+ WHERE i.item_id = 't1'
+UNION ALL
+SELECT pg_temp.id('cd1'), i.run_id, i.run_id, 1, i.id, u.id, 1, 'chunk', '{}', 'alpha', pg_temp.v(1)
+  FROM search_item i JOIN search_unit u ON u.search_item_id = i.id WHERE i.item_id = 'other';
+
 -- Item ids in the order found, or snippets, by one of the two searches as the API.
-CREATE FUNCTION pg_temp.hits(how text, model text, lim int, run text DEFAULT NULL, q text DEFAULT 'alpha', col text DEFAULT 'item_id')
+CREATE FUNCTION pg_temp.hits(how text, model text, lim int, run text DEFAULT NULL, q text DEFAULT 'alpha', col text DEFAULT 'item_id',
+                             vers text DEFAULT '1')
 RETURNS text[] LANGUAGE plpgsql AS $$
 DECLARE r text[];
 BEGIN
   SET LOCAL ROLE search_app;
   IF how = 'vector' THEN
     EXECUTE format('SELECT array_agg(%I::text) FROM search_by_vector($1, $2, $3, $4, $5)', col)
-      INTO r USING pg_temp.v(0), model, '1', lim, pg_temp.id(run);
+      INTO r USING pg_temp.v(0), model, vers, lim, pg_temp.id(run);
   ELSE
     EXECUTE format('SELECT array_agg(%I::text) FROM search_by_keyword($1, $2, $3, $4, $5)', col)
-      INTO r USING q, model, '1', lim, pg_temp.id(run);
+      INTO r USING q, model, vers, lim, pg_temp.id(run);
   END IF;
   RESET ROLE;
   RETURN coalesce(r, '{}');
 END $$;
 
 DO $$
-DECLARE how text; lim int; r text[]; d double precision[]; n bigint;
+DECLARE how text; lim int; r text[]; d double precision[];
 BEGIN
   FOREACH how IN ARRAY '{vector,keyword}'::text[] LOOP
     -- More than 100 chunks of b1 are better, and none of them hides b2.
@@ -393,7 +414,18 @@ BEGIN
     ASSERT cardinality(r) = 300, how || ' is not capped at 300: ' || cardinality(r);
     ASSERT (SELECT max(c) FROM (SELECT count(*) AS c FROM unnest(r) x GROUP BY x) z) = 3, how || ': not 3 per item';
   END LOOP;
-  -- The best 3 are kept, best first.
+  -- The best 3 are kept, best first. In b5 the best chunks were written last.
+  PERFORM pg_temp.eq('best of t1 by vector', (SELECT string_agg(round(acosd(1 - x::numeric::double precision))::text, ',' ORDER BY o)
+    FROM unnest(pg_temp.hits('vector', 't', 10, 'b5', col => 'distance')) WITH ORDINALITY AS t(x, o)), '11,12,13');
+  PERFORM pg_temp.eq('best of t1 by keyword', pg_temp.hits('keyword', 't', 10, 'b5', col => 'snippet')::text,
+    '{"alpha alpha alpha alpha alpha alpha","alpha alpha alpha alpha alpha","alpha alpha alpha alpha"}');
+  -- The same model in another version is another model.
+  FOREACH how IN ARRAY '{vector,keyword}'::text[] LOOP
+    ASSERT pg_temp.hits(how, 't', 10, vers => '2') = '{other}', how || ' in all Runs mixes versions';
+    ASSERT pg_temp.hits(how, 't', 10, 'b6', vers => '2') = '{other}', how || ' in one Run mixes versions';
+    ASSERT pg_temp.hits(how, 't', 10, 'b6') = '{}', how || ' in one Run ignores the version';
+    ASSERT NOT 'other' = ANY (pg_temp.hits(how, 't', 10)), how || ' in all Runs ignores the version';
+  END LOOP;
   PERFORM pg_temp.eq('best of s1', (SELECT string_agg(round(acosd(1 - x::numeric::double precision))::text, ',' ORDER BY o)
     FROM unnest(pg_temp.hits('vector', 'p', 10, 'b2', col => 'distance')) WITH ORDINALITY AS t(x, o)), '61,62,63,70,75');
   PERFORM pg_temp.eq('vector order', pg_temp.hits('vector', 'p', 12)::text,
@@ -409,22 +441,63 @@ BEGIN
        = ARRAY(SELECT chunk_id FROM search_by_vector(pg_temp.v(0), 'p', '1', 50, NULL)), '4 arguments by vector';
   ASSERT ARRAY(SELECT chunk_id FROM search_by_keyword('alpha', 'p', '1', 50))
        = ARRAY(SELECT chunk_id FROM search_by_keyword('alpha', 'p', '1', 50, NULL)), '4 arguments by keyword';
+END $$;
 
-  -- One Run never uses the HNSW index, even when the planner is pushed to it. All
-  -- Runs do. The plans are made again, because an earlier one may be kept.
-  SET LOCAL plan_cache_mode = force_custom_plan;
-  SET LOCAL enable_seqscan = off;
-  SET LOCAL enable_bitmapscan = off;
-  SET LOCAL enable_sort = off;
-  n := pg_stat_get_xact_numscans('search_chunk_embedding_idx'::regclass);
-  PERFORM pg_temp.hits('vector', 'p', 10, 'b2');
-  ASSERT pg_stat_get_xact_numscans('search_chunk_embedding_idx'::regclass) = n, 'one Run was searched with the HNSW index';
-  PERFORM pg_temp.hits('vector', 'p', 10);
-  ASSERT pg_stat_get_xact_numscans('search_chunk_embedding_idx'::regclass) > n, 'all Runs were searched without the HNSW index';
-  RESET plan_cache_mode;
-  RESET enable_seqscan;
-  RESET enable_bitmapscan;
-  RESET enable_sort;
+-- The HNSW index is for a caller who may read more than 10,000 chunks. b7 has them,
+-- all better than those of b1, and b8 has 3 items far from the query. ba1 (closed),
+-- ba2 (another version), ba3 (not finished) and ba4 (another model) are as good as b7,
+-- and nobody may find them. The index is made again after the chunks, which is faster.
+DROP INDEX search_chunk_embedding_idx;
+SELECT pg_temp.run(r, 'running', CASE WHEN r IN ('ba2', 'ba3', 'ba4') THEN 'open' ELSE 'closed' END, 'all', NULL, 1)
+  FROM unnest('{b7,b8,ba1,ba2,ba3,ba4}'::text[]) r;
+INSERT INTO search_index (id, run_id, rev_no, embedding_model_id, embedding_model_version, status, finished_at)
+SELECT pg_temp.id(r), pg_temp.id(r), 1, CASE r WHEN 'ba4' THEN 'other' ELSE 'p' END, CASE r WHEN 'ba2' THEN '2' ELSE '1' END,
+       CASE r WHEN 'ba3' THEN 'processing' ELSE 'succeeded' END, CASE WHEN r <> 'ba3' THEN now() END
+  FROM unnest('{b7,b8,ba1,ba2,ba3,ba4}'::text[]) r;
+INSERT INTO search_item (run_id, rev_no, item_id, kind)
+SELECT pg_temp.id('b7'), 1, 'm' || n, 'pdf' FROM generate_series(101, 200) n
+UNION ALL SELECT pg_temp.id('b8'), 1, 'f' || n, 'pdf' FROM generate_series(1, 3) n
+UNION ALL SELECT pg_temp.id(r), 1, 'bad' || n, 'pdf' FROM unnest('{ba1,ba2,ba3,ba4}'::text[]) r, generate_series(10, 19) n;
+INSERT INTO search_chunk (search_index_id, run_id, rev_no, search_item_id, chunk_no, chunk_kind, anchor, chunk_text, embedding)
+SELECT i.run_id, i.run_id, 1, i.id, n, 'summary', '{}', 'beta',
+       pg_temp.v(CASE WHEN i.item_id LIKE 'f%' THEN 90 ELSE n * 0.01 + right(i.item_id, 2)::int * 0.0001 END)
+  FROM search_item i, generate_series(1, 101) n
+ WHERE i.run_id = pg_temp.id('b7') OR i.item_id LIKE 'bad%' OR i.run_id = pg_temp.id('b8') AND n = 1;
+CREATE INDEX search_chunk_embedding_idx ON search_chunk USING hnsw (embedding vector_cosine_ops) WITH (m = 4, ef_construction = 8);
+ANALYZE search_chunk, search_item, search_index, search_run;
+
+-- What is found with these permissions, and whether the HNSW index was used, even
+-- when the planner is pushed to it. The plan is made again each time.
+CREATE FUNCTION pg_temp.by_index(grants jsonb, lim int, run text DEFAULT NULL, OUT items text[], OUT used boolean) LANGUAGE plpgsql
+SET plan_cache_mode = force_custom_plan SET enable_seqscan = off SET enable_bitmapscan = off SET enable_sort = off AS $$
+DECLARE n bigint := pg_stat_get_xact_tuples_returned('search_chunk_embedding_idx'::regclass);
+BEGIN
+  PERFORM set_config('search.grants', grants::text, true);
+  items := pg_temp.hits('vector', 'p', lim, run);
+  used := pg_stat_get_xact_tuples_returned('search_chunk_embedding_idx'::regclass) > n;
+  PERFORM set_config('search.grants', '', true);
+END $$;
+DO $$
+DECLARE r record; far jsonb := pg_temp.g('{run.write}', 'run', pg_temp.id('b8')); near jsonb := pg_temp.g('{run.write}', 'run', pg_temp.id('b7'));
+BEGIN
+  r := pg_temp.by_index(near || far, 10);
+  ASSERT r.used AND cardinality(r.items) = 10, 'who may read much is not searched with the HNSW index: ' || r::text;
+  r := pg_temp.by_index(near || far, 300);
+  ASSERT r.used AND cardinality(r.items) > 100, 'a long list with the HNSW index: ' || r::text;
+  ASSERT NOT EXISTS (SELECT 1 FROM unnest(r.items) x WHERE x LIKE 'bad%'), 'the HNSW index gives what nobody may find: ' || r::text;
+  r := pg_temp.by_index(near || far, 10, 'b2');
+  ASSERT NOT r.used AND cardinality(r.items) = 5, 'one Run was searched with the HNSW index: ' || r::text;
+  -- Who may read little finds all of it, also what is far from the query.
+  r := pg_temp.by_index(far, 300, 'b8');
+  ASSERT cardinality(r.items) = 3, 'far items in one Run: ' || r::text;
+  r := pg_temp.by_index(far, 10);
+  ASSERT NOT r.used AND r.items[1:3] = '{long,long,long}', 'who may read little was searched with the HNSW index: ' || r::text;
+  UPDATE search_run SET access_mode = 'closed' WHERE run_id IN (pg_temp.id('b1'), pg_temp.id('b2'));
+  r := pg_temp.by_index(far, 10);
+  PERFORM pg_temp.eq('only far items', (SELECT string_agg(x, ',' ORDER BY x) FROM unnest(r.items) x), 'f1,f2,f3');
+  -- Without this setting the index gives up after 40 chunks. Too few chunks here to see it.
+  ASSERT (SELECT 'hnsw.iterative_scan=relaxed_order' = ANY (proconfig) FROM pg_proc WHERE proname = 'search_by_vector'),
+    'search_by_vector does not scan the index iteratively';
 END $$;
 
 -- Snippets. The order found is w1, w2, w3 by vector.
@@ -441,6 +514,10 @@ SELECT pg_temp.eq('snippet for ' || q, (pg_temp.hits('keyword', 's', 10, run, q,
     ('b3', 'zebra or slope', 'The gradient shows the slope.'),
     -- A word after a minus does not count.
     ('b3', 'learn -"much nothing"', 'Descent uses a gradient and a learning rate.'),
+    -- Also after "or", and for words in quotes. The other words still count.
+    ('b3', 'slope or -tree', 'The gradient shows the slope.'),
+    ('b3', 'slope or -"much nothing"', 'The gradient shows the slope.'),
+    ('b3', '"gradient descent" or -"o''reilly\x tree"', 'Descent uses a gradient and a learning rate.'),
     -- In the language of the chunk: "cheval" is found as "chevaux".
     ('b4', 'cheval', 'Les chevaux mangent.')) AS t (run, q, want);
 -- A chunk without passages gives its start.

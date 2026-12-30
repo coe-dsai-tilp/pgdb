@@ -295,20 +295,22 @@ puts it in this form first. Set it with `true`, for the transaction only.
 Otherwise a pooled connection would keep one caller's permissions for the next.
 
 Each function returns the chunk, the Run and its revision, the item id, the
-anchor and a snippet, best first. Equal results always come in the same order. The
-application merges the two lists, for example by reciprocal rank fusion, and
-groups the results by item.
+anchor and a snippet, best first. Equal results come in the same order, except when
+the HNSW index is used (see below): there, equal chunks can come in another order when
+the limit changes. The application merges the two lists, for example by reciprocal rank
+fusion, and groups the results by item.
 
 - **At most 3 chunks of one item**, the best ones, so that a long lesson does not
   fill the list. The limit counts what is left, and is never more than 300.
 - **One Run.** Without the last argument, all Runs are searched. With it, only that
   Run, and the access rules still apply. Every chunk of the Run is compared, so the
   answer is exact.
-- **All Runs, by vector.** The function first takes 10 times the limit from the HNSW
-  index, and then keeps 3 per item. If one item has more good chunks than that, fewer
-  items are found. The index scans iteratively (pgvector 0.8), but it stops after
-  20,000 chunks. So a caller who may read only a small part of all Runs can still get
-  fewer results than there are.
+- **All Runs, by vector.** If the caller may read at most 10,000 chunks, all of them are
+  compared, and the answer is exact. Otherwise the function first takes 10 times the
+  limit from the HNSW index, and then keeps 3 per item. If one item has more good chunks
+  than that, fewer items are found. The index scans iteratively (pgvector 0.8), but it
+  stops after 20,000 chunks. So with very many chunks, a caller who may read more than
+  10,000 of them can still get fewer results than there are.
 - **By keyword**, the query is read in each language in use, and matches a chunk only
   in its own. The answer is exact.
 - **The snippet** is one passage of the chunk. By vector it is the passage nearest to

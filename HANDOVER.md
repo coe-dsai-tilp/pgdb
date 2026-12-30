@@ -108,8 +108,9 @@ Each of these belongs in `commons`, not here.
   only the current revision is searched.
 - Make every index again that is older than `20261228235500`. It has no passages, so its
   snippets are only the start of the chunk.
-- In a search of all Runs by vector, someone who may read only a few of many Runs may
-  get fewer results than there are. See `docs/search/data-model.md`, "Searching".
+- In a search of all Runs by vector, someone who may read more than 10,000 chunks, but
+  only a small part of all, may get fewer results than there are. See
+  `docs/search/data-model.md`, "Searching".
 - Search speed on real data, and whether the HNSW index is used then.
 - The list of `modality` values and the bucket of the unit files are assumed.
 

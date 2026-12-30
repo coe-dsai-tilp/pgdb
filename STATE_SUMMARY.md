@@ -133,6 +133,12 @@ Run on 2026-12-23:
   a limit of 100: all Runs by vector took about 45 ms, one Run by vector about 7 ms, and a
   keyword found in a third of the chunks 60 to 85 ms. In 40 Runs, the search in one Run gave
   the same as a comparison with every chunk.
+- Search with `20261230150000`, on 18.7 and 16.16, run in the same way: all 7 migrations
+  applied, rolled back and re-applied, the checks pass, and 20 faults put in on purpose are
+  caught, also those of issue 33. The tests of the search service pass on it.
+- By hand, on the same 50,000 chunks and with a limit of 100: a caller who may read one Run
+  of 250 now finds all 30 places there are to find, in 60 to 140 ms. Before, 13 of the 30
+  given were right. A caller who may read 200 Runs still uses the HNSW index, in 50 to 65 ms.
 
 What the search checks cover:
 

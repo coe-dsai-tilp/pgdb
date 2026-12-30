@@ -48,11 +48,14 @@ END $$;
 CREATE FUNCTION public.search_by_keyword(p_query text, p_model_id text, p_model_version text, p_limit integer DEFAULT 20, p_run_id uuid DEFAULT NULL::uuid) RETURNS TABLE(chunk_id uuid, run_id uuid, rev_no integer, item_id text, anchor jsonb, snippet text, rank real)
     LANGUAGE sql STABLE SECURITY DEFINER
     SET search_path TO 'public', 'pg_temp'
-    AS $$
-  -- querytree() leaves out the words after a minus. Its text also reads as a
-  -- tsvector, which gives the words. The operators in it match no word.
+    AS $_$
+  -- The words of the query, without those after a minus: a word, or words in quotes
+  -- joined by <->. What is left also reads as a tsvector, which gives the words. The
+  -- operators in it match no word. querytree() would not do: it gives no word at all
+  -- for "signal or -tree".
   WITH q AS MATERIALIZED (
-    SELECT t.ts_config, t.query, tsvector_to_array(querytree(t.query)::tsvector) AS words
+    SELECT t.ts_config, t.query, tsvector_to_array(regexp_replace(t.query::text,
+             $re$!(?:'(?:[^'\\]|''|\\\\)*'|\( '(?:[^'\\]|''|\\\\)*'(?: <(?:-|\d+)> '(?:[^'\\]|''|\\\\)*')* \))$re$, '', 'g')::tsvector) AS words
       FROM (SELECT l.ts_config, websearch_to_tsquery(l.ts_config, p_query) AS query
               FROM (SELECT DISTINCT x.ts_config FROM search_index x
                      WHERE x.status = 'succeeded'
@@ -92,7 +95,7 @@ CREATE FUNCTION public.search_by_keyword(p_query text, p_model_id text, p_model_
     JOIN search_chunk c ON c.id = b.id
     JOIN search_item i  ON i.id = c.search_item_id
    ORDER BY b.rank DESC, b.id
-$$;
+$_$;
 
 
 --
@@ -105,17 +108,36 @@ CREATE FUNCTION public.search_by_vector(p_query public.vector, p_model_id text, 
     SET "hnsw.iterative_scan" TO 'relaxed_order'
     SET random_page_cost TO '1.1'
     AS $$
-  WITH near AS MATERIALIZED (
+  WITH readable AS MATERIALIZED (
+    SELECT search_item_id FROM search_readable_items()
+  ), few AS MATERIALIZED (
+    -- Stops counting at one more than the most.
+    SELECT count(*) <= 10000 AS yes
+      FROM (SELECT FROM readable r JOIN search_chunk c ON c.search_item_id = r.search_item_id
+             WHERE p_run_id IS NULL
+             LIMIT 10001) AS s
+  ), near AS MATERIALIZED (
     (SELECT c.id, c.search_item_id, c.embedding <=> p_query AS distance
        FROM search_chunk c
       WHERE p_run_id IS NULL
+        AND NOT (SELECT yes FROM few)
         AND (c.search_index_id IN (SELECT x.id FROM search_index x
                                     WHERE x.status = 'succeeded'
                                       AND x.embedding_model_id = p_model_id
                                       AND x.embedding_model_version = p_model_version)) IS TRUE
-        AND (c.search_item_id IN (SELECT search_item_id FROM search_readable_items())) IS TRUE
+        AND (c.search_item_id IN (SELECT search_item_id FROM readable)) IS TRUE
       ORDER BY c.embedding <=> p_query
       LIMIT 10 * least(p_limit, 300))
+    UNION ALL
+    (SELECT c.id, c.search_item_id, c.embedding <=> p_query
+       FROM readable r
+       JOIN search_chunk c ON c.search_item_id = r.search_item_id
+       JOIN search_index x ON x.id = c.search_index_id
+      WHERE p_run_id IS NULL
+        AND (SELECT yes FROM few)
+        AND x.status = 'succeeded'
+        AND x.embedding_model_id = p_model_id
+        AND x.embedding_model_version = p_model_version)
     UNION ALL
     (SELECT c.id, c.search_item_id, c.embedding <=> p_query
        FROM search_index x
@@ -124,7 +146,7 @@ CREATE FUNCTION public.search_by_vector(p_query public.vector, p_model_id text, 
         AND x.status = 'succeeded'
         AND x.embedding_model_id = p_model_id
         AND x.embedding_model_version = p_model_version
-        AND (c.search_item_id IN (SELECT search_item_id FROM search_readable_items())) IS TRUE)
+        AND (c.search_item_id IN (SELECT search_item_id FROM readable)) IS TRUE)
   ), best AS MATERIALIZED (
     SELECT n.id, n.distance
       FROM (SELECT near.id, near.distance,
@@ -719,4 +741,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261222180200'),
     ('20261222180300'),
     ('20261222180400'),
-    ('20261228235500');
+    ('20261228235500'),
+    ('20261230150000');
