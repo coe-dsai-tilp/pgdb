@@ -72,7 +72,7 @@ The API writes a `job` row, and a worker takes it with these functions:
 
 | Function | What it does |
 |----------|--------------|
-| `take_job(kinds)` | Takes the oldest Job that is due, of the kinds this worker can do. Two workers never get the same one |
+| `take_job(kinds)` | Takes the oldest Job that is due, of the kinds this worker can do. Two workers never get the same one. A Job with `not_before` in its `params`, such as an erasure, waits until then |
 | `keep_job(job, attempt)` | Says that the worker is still at it, at least every few minutes. `false` means that it must stop |
 | `finish_job(job, attempt, result, warnings)` | The work is done. Call it in the transaction that saves the work, so that both or neither are there |
 | `fail_job(job, attempt, problem, again)` | The try failed. With `again`, the Job is due once more after 1 minute, then after 2 |

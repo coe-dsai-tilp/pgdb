@@ -19,6 +19,8 @@ CREATE INDEX job_processing_idx ON job (updated_at) WHERE status = 'processing';
 -- was given up cannot end a Job that another one has taken since.
 --
 -- A Job that failed for a passing reason is due again after 1 minute, then after 2.
+-- params.not_before, if there, is honoured as well: an erasure waits for its grace period.
+-- A date that cannot be read is never due, and does not stop the other Jobs.
 CREATE FUNCTION take_job(p_kinds text[])
 RETURNS TABLE (id uuid, kind text, created_by uuid, run_id uuid, course_id uuid, upload_id uuid,
                params jsonb, attempts int)
@@ -30,6 +32,10 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $
                     AND q.kind = ANY (p_kinds)
                     AND (q.started_at IS NULL
                          OR q.started_at <= now() - make_interval(mins => q.attempts))
+                    AND CASE WHEN q.params ->> 'not_before' IS NULL THEN true
+                             WHEN pg_input_is_valid(q.params ->> 'not_before', 'timestamptz')
+                             THEN (q.params ->> 'not_before')::timestamptz <= now()
+                             ELSE false END
                   ORDER BY q.created_at, q.id
                   LIMIT 1
                     FOR UPDATE SKIP LOCKED)

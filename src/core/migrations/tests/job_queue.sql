@@ -94,6 +94,15 @@ SELECT pg_temp.is_same('failed', pg_temp.state('b'), 'failed 3 finished Broken')
 SELECT take_job(ARRAY['repo.create']);
 SELECT pg_temp.is_same('for good', fail_job(id, 1, '{"title": "Not valid"}'), 'failed') FROM name WHERE name = 'c';
 
+-- not_before is honoured. A date that cannot be read does not stop the Jobs behind it.
+INSERT INTO job (kind, params, created_at)
+  SELECT 'user.erasure', jsonb_build_object('name', n, 'not_before', d), now() - a
+    FROM (VALUES ('broken', to_jsonb('soon'::text), interval '3 days'),
+                 ('later', to_jsonb(now() + interval '1 minute'), '2 days'),
+                 ('due', to_jsonb(to_char(now() AT TIME ZONE 'Asia/Kolkata' - interval '1 minute', 'YYYY-MM-DD"T"HH24:MI:SS"+05:30"')), '1 day')) v (n, d, a);
+SELECT pg_temp.is_same('not before', (SELECT params ->> 'name' FROM take_job(ARRAY['user.erasure'])), 'due');
+SELECT pg_temp.is_same('not yet', (SELECT count(*)::text FROM take_job(ARRAY['user.erasure'])), '0');
+
 -- A worker that went silent. One that says something in time keeps its Job.
 SELECT take_job(ARRAY['qb.build']);
 SELECT pg_temp.earlier('d', '4 minutes');

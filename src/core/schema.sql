@@ -1225,6 +1225,10 @@ CREATE FUNCTION public.take_job(p_kinds text[]) RETURNS TABLE(id uuid, kind text
                     AND q.kind = ANY (p_kinds)
                     AND (q.started_at IS NULL
                          OR q.started_at <= now() - make_interval(mins => q.attempts))
+                    AND CASE WHEN q.params ->> 'not_before' IS NULL THEN true
+                             WHEN pg_input_is_valid(q.params ->> 'not_before', 'timestamptz')
+                             THEN (q.params ->> 'not_before')::timestamptz <= now()
+                             ELSE false END
                   ORDER BY q.created_at, q.id
                   LIMIT 1
                     FOR UPDATE SKIP LOCKED)
