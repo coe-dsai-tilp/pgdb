@@ -20,7 +20,7 @@ its own. Both are released since 1.0.0. How far apart the databases are hosted i
 | Area | Where | State |
 |------|-------|-------|
 | Architecture | `docs/architecture.md` | How the services are kept apart, what they get from Core, hosting |
-| Core | `src/core/`, `docs/core/` | 31 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
+| Core | `src/core/`, `docs/core/` | 33 migrations, 10 of them an exact copy from `commons`. Dump in `src/core/schema.sql`. Checks pass |
 | Search migrations | `src/search/migrations/` | 6 files, `dbmate`. Dump in `src/search/schema.sql`. Checks pass |
 | Search checks | `src/search/migrations/tests/` | Apply, roll back, re-apply, and the search checks |
 | Search data model | `docs/search/data-model.md` | What comes from Core, diagram, tables, who finds what, searching, indexing |
