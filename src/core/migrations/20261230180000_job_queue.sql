@@ -14,11 +14,14 @@ CREATE INDEX job_processing_idx ON job (updated_at) WHERE status = 'processing';
 -- Takes the oldest Job of the given kinds that is due, and returns it. Nothing is
 -- returned if there is none. A worker names only the kinds it can do, so the others
 -- stay queued. Two workers never get the same Job: one that is locked is skipped.
+-- Call this and keep_job in a transaction of their own. The time of a sign of life is
+-- the start of its transaction, and a crash would undo the count of the tries.
 --
 -- attempts is also the ticket of this try. The calls below need it, so a worker that
 -- was given up cannot end a Job that another one has taken since.
 --
--- A Job that failed for a passing reason is due again after 1 minute, then after 2.
+-- A Job that failed for a passing reason, or was lost, is due again 1 minute after
+-- that, then 2. While it is queued, updated_at is when that was.
 -- params.not_before, if there, is honoured as well: an erasure waits for its grace period.
 -- A date that cannot be read is never due, and does not stop the other Jobs.
 CREATE FUNCTION take_job(p_kinds text[])
@@ -30,8 +33,8 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $
    WHERE j.id = (SELECT q.id FROM job q
                   WHERE q.status = 'queued'
                     AND q.kind = ANY (p_kinds)
-                    AND (q.started_at IS NULL
-                         OR q.started_at <= now() - make_interval(mins => q.attempts))
+                    AND (q.attempts = 0
+                         OR q.updated_at <= now() - make_interval(mins => q.attempts))
                     AND CASE WHEN q.params ->> 'not_before' IS NULL THEN true
                              WHEN pg_input_is_valid(q.params ->> 'not_before', 'timestamptz')
                              THEN (q.params ->> 'not_before')::timestamptz <= now()
@@ -80,6 +83,7 @@ BEGIN
   END IF;
   UPDATE job j
      SET status      = CASE WHEN p_again AND j.attempts < 3 THEN 'queued' ELSE 'failed' END,
+         started_at  = CASE WHEN p_again AND j.attempts < 3 THEN NULL ELSE j.started_at END,
          finished_at = CASE WHEN p_again AND j.attempts < 3 THEN NULL ELSE now() END,
          problem     = CASE WHEN p_again AND j.attempts < 3 THEN NULL ELSE p_problem END
    WHERE j.id = p_job AND j.attempts = p_attempt AND j.status = 'processing'
@@ -111,6 +115,7 @@ BEGIN
   )
   UPDATE job j
      SET status      = CASE WHEN j.attempts < 3 THEN 'queued' ELSE 'failed' END,
+         started_at  = CASE WHEN j.attempts < 3 THEN NULL ELSE j.started_at END,
          finished_at = CASE WHEN j.attempts < 3 THEN NULL ELSE now() END,
          problem     = CASE WHEN j.attempts < 3 THEN NULL ELSE p_problem END
     FROM lost WHERE j.id = lost.id;

@@ -377,6 +377,7 @@ BEGIN
   END IF;
   UPDATE job j
      SET status      = CASE WHEN p_again AND j.attempts < 3 THEN 'queued' ELSE 'failed' END,
+         started_at  = CASE WHEN p_again AND j.attempts < 3 THEN NULL ELSE j.started_at END,
          finished_at = CASE WHEN p_again AND j.attempts < 3 THEN NULL ELSE now() END,
          problem     = CASE WHEN p_again AND j.attempts < 3 THEN NULL ELSE p_problem END
    WHERE j.id = p_job AND j.attempts = p_attempt AND j.status = 'processing'
@@ -1039,6 +1040,7 @@ BEGIN
   )
   UPDATE job j
      SET status      = CASE WHEN j.attempts < 3 THEN 'queued' ELSE 'failed' END,
+         started_at  = CASE WHEN j.attempts < 3 THEN NULL ELSE j.started_at END,
          finished_at = CASE WHEN j.attempts < 3 THEN NULL ELSE now() END,
          problem     = CASE WHEN j.attempts < 3 THEN NULL ELSE p_problem END
     FROM lost WHERE j.id = lost.id;
@@ -1223,8 +1225,8 @@ CREATE FUNCTION public.take_job(p_kinds text[]) RETURNS TABLE(id uuid, kind text
    WHERE j.id = (SELECT q.id FROM job q
                   WHERE q.status = 'queued'
                     AND q.kind = ANY (p_kinds)
-                    AND (q.started_at IS NULL
-                         OR q.started_at <= now() - make_interval(mins => q.attempts))
+                    AND (q.attempts = 0
+                         OR q.updated_at <= now() - make_interval(mins => q.attempts))
                     AND CASE WHEN q.params ->> 'not_before' IS NULL THEN true
                              WHEN pg_input_is_valid(q.params ->> 'not_before', 'timestamptz')
                              THEN (q.params ->> 'not_before')::timestamptz <= now()

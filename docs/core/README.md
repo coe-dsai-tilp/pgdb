@@ -75,10 +75,11 @@ The API writes a `job` row, and a worker takes it with these functions:
 | `take_job(kinds)` | Takes the oldest Job that is due, of the kinds this worker can do. Two workers never get the same one. A Job with `not_before` in its `params`, such as an erasure, waits until then |
 | `keep_job(job, attempt)` | Says that the worker is still at it, at least every few minutes. `false` means that it must stop |
 | `finish_job(job, attempt, result, warnings)` | The work is done. Call it in the transaction that saves the work, so that both or neither are there |
-| `fail_job(job, attempt, problem, again)` | The try failed. With `again`, the Job is due once more after 1 minute, then after 2 |
+| `fail_job(job, attempt, problem, again)` | The try failed. With `again`, the Job is due once more 1 minute later, and the second time 2 |
 | `requeue_lost_jobs(problem, silent)` | Gives up on workers that have been silent, by default for 5 minutes |
 
-`attempt` is the number that `take_job()` returned. A worker that was given up cannot end
+Call `take_job()` and `keep_job()` in a transaction of their own. `attempt` is the number
+that `take_job()` returned. A worker that was given up cannot end
 a Job that another one has taken since. After the third try a Job is `failed`.
 
 `docs/api.md` in `commons` sends the Jobs through SQS as well. This does not need it: a

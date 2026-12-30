@@ -28,7 +28,7 @@ INSERT INTO job (id, kind, params, created_at)
     FROM name;
 GRANT SELECT ON name TO commons_worker;
 CREATE FUNCTION pg_temp.state(p_name text) RETURNS text LANGUAGE sql AS $$
-  SELECT concat_ws(' ', status, attempts, CASE WHEN finished_at IS NOT NULL THEN 'finished' END,
+  SELECT concat_ws(' ', status, attempts, CASE WHEN (started_at IS NULL) <> (status = 'queued') THEN 'started_at is wrong' END, CASE WHEN finished_at IS NOT NULL THEN 'finished' END,
                    result ->> 'rev_no', problem ->> 'title', nullif(warnings, '[]'))
     FROM job WHERE id = (SELECT id FROM name WHERE name = p_name)
 $$;
@@ -76,6 +76,7 @@ RESET ROLE;
 SELECT pg_temp.is_same('finished', pg_temp.state('a'), 'succeeded 1 finished 4 ["alt text"]');
 
 -- A passing failure: due after 1 minute, then after 2, and the third is the last.
+SELECT pg_temp.earlier('b', '10 minutes'); -- a long try: the wait begins when it fails
 SELECT pg_temp.is_same('again', fail_job(id, 1, '{"title": "Broken"}', true), 'queued') FROM name WHERE name = 'b';
 SELECT pg_temp.is_same('queued again', pg_temp.state('b'), 'queued 1');
 SELECT pg_temp.earlier('b', '59 seconds');
@@ -114,10 +115,13 @@ SELECT pg_temp.earlier('d', '2 minutes');
 SELECT pg_temp.is_same('lost', requeue_lost_jobs('{"title": "Lost"}')::text, '1');
 SELECT pg_temp.is_same('queued after loss', pg_temp.state('d'), 'queued 1');
 SELECT pg_temp.is_same('the lost worker', pg_temp.try(format('SELECT finish_job(%L, 1, ''{}'')', id)), 'job-not-yours') FROM name WHERE name = 'd';
+SELECT pg_temp.is_same('lost, too early', (SELECT count(*)::text FROM take_job(ARRAY['qb.build'])), '0');
+SELECT pg_temp.earlier('d', '1 minute');
 SELECT pg_temp.is_same('taken again', (SELECT attempts::text FROM take_job(ARRAY['qb.build'])), '2');
 SELECT pg_temp.is_same('the lost worker, later', pg_temp.try(format('SELECT finish_job(%L, 1, ''{}'')', id)), 'job-not-yours') FROM name WHERE name = 'd';
 SELECT pg_temp.earlier('d', '6 minutes');
 SELECT requeue_lost_jobs('{"title": "Lost"}');
+SELECT pg_temp.earlier('d', '2 minutes');
 SELECT take_job(ARRAY['qb.build']);
 SELECT pg_temp.earlier('d', '6 minutes');
 SELECT pg_temp.is_same('lost three times', requeue_lost_jobs('{"title": "Lost"}')::text, '1');
