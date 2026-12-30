@@ -28,6 +28,7 @@ it as it is.
 | `20261222180300_search_chunks` | pgvector, `search_unit`, `search_chunk` and their indexes |
 | `20261222180400_search_access` | Who may read what, and the two search functions |
 | `20261228235500_search_passages` | `search_passage`, and the two search functions again: one Run only, at most 3 chunks of an item, and snippets that show the match |
+| `20261230150000_search_few_readable` | The two search functions again: a caller who may read at most 10,000 chunks finds all of them by vector, and the right snippet for a query such as `signal or -tree` |
 
 ## Checking a change
 
