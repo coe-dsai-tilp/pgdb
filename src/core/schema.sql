@@ -169,7 +169,7 @@ DECLARE
   v     jsonb;
 BEGIN
   -- A Run holds 256 MB of revisions, and none can be removed. A manifest.json has at most 1 MB.
-  IF length(p_build::text) > 4000000 THEN
+  IF octet_length(p_build::text) > 4000000 THEN
     RETURN 'it is larger than 4 MB';
   END IF;
   IF jsonb_typeof(p_build -> 'item_ids') IS DISTINCT FROM 'array'
@@ -183,24 +183,27 @@ BEGIN
   IF EXISTS (SELECT 1 FROM jsonb_array_elements(p_build -> 'item_ids') i WHERE jsonb_typeof(i) <> 'string' OR i = '""') THEN
     RETURN 'an item id is not a string';
   END IF;
-  -- One field of another type, and the API cannot read the revision at all.
+  -- One field of another type, and the API cannot read the revision at all, or no later
+  -- build can number its items. A new field needs a migration.
   IF EXISTS (SELECT 1 FROM jsonb_array_elements(items) i
               WHERE jsonb_typeof(i) <> 'object'
                  OR EXISTS (SELECT 1 FROM unnest(ARRAY['item_id', 'title', 'kind', 'path']) f
                              WHERE jsonb_typeof(i -> f) IS DISTINCT FROM 'string')
                  OR jsonb_typeof(i -> 'flags') IS DISTINCT FROM 'object'
-                 OR jsonb_path_exists(i, 'strict $.flags.* ? (@.type() != "boolean")')) THEN
-    RETURN 'an item needs item_id, title, kind and path as text, and flags that are true or false';
+                 OR jsonb_path_exists(i, 'strict $.flags.* ? (@.type() != "boolean")')
+                 OR (i -> 'flags') - ARRAY['teaser', 'preview', 'hidden'] <> '{}'
+                 OR i - ARRAY['item_id', 'title', 'kind', 'path', 'flags', 'was', 'was_in'] <> '{}'
+                 OR jsonb_typeof(i -> 'was') <> 'string'
+                 OR jsonb_typeof(i -> 'was_in') <> 'number' OR i ->> 'was_in' !~ '^\d{1,9}$') THEN
+    RETURN 'an item needs item_id, title, kind and path as text, flags that are true or false, and no other field than was and was_in';
   END IF;
   ids := ARRAY(SELECT jsonb_array_elements_text(p_build -> 'item_ids') ORDER BY 1);
   IF ids IS DISTINCT FROM ARRAY(SELECT DISTINCT i ->> 'item_id' FROM jsonb_array_elements(items) i ORDER BY 1)
      OR cardinality(ids) <> jsonb_array_length(items) THEN
     RETURN 'item_ids and manifest.items differ';
   END IF;
-  -- Go reads "Title" as title.
-  IF EXISTS (SELECT 1 FROM (SELECT p_build -> 'manifest' UNION ALL SELECT i FROM jsonb_array_elements(items) i
-                            UNION ALL SELECT i -> 'flags' FROM jsonb_array_elements(items) i) o (o),
-                           jsonb_object_keys(o) name WHERE name !~ '^[a-z_]+$') THEN
+  -- Go reads "Items" as items.
+  IF EXISTS (SELECT 1 FROM jsonb_object_keys(p_build -> 'manifest') name WHERE name !~ '^[a-z_]+$') THEN
     RETURN 'a key of the manifest has other characters than a to z and _';
   END IF;
   -- The path decides which item a file belongs to, and so who may read it.
@@ -267,6 +270,25 @@ CREATE FUNCTION public.build_prefix(p_run uuid, p_job uuid, p_attempt integer) R
     SET search_path TO 'pg_catalog', 'public', 'pg_temp'
     AS $$
   SELECT format('runs/%s/%s-%s/', p_run, p_job, p_attempt)
+$$;
+
+
+--
+-- Name: build_published(uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.build_published(p_run uuid, p_job uuid) RETURNS text
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+  SELECT CASE WHEN o.id = j.id THEN 'this' ELSE 'newer' END
+    FROM job j
+    JOIN job o ON o.run_id = p_run AND o.kind = 'revision.build' AND (o.created_at, o.id) >= (j.created_at, j.id)
+    JOIN run r ON r.id = p_run
+   CROSS JOIN LATERAL jsonb_array_elements(r.revisions) v
+   WHERE j.id = p_job AND starts_with(v ->> 's3_prefix', format('runs/%s/%s-', p_run, o.id))
+   ORDER BY o.id = j.id DESC
+   LIMIT 1
 $$;
 
 
@@ -714,24 +736,29 @@ CREATE FUNCTION public.job_failed() RETURNS trigger
 DECLARE
   the_org  uuid;
   the_name text;
-  again    boolean := EXISTS (SELECT 1 FROM app_user u WHERE u.id = NEW.created_by AND u.status = 'active');
+  the_course uuid := NEW.course_id;
+  again    boolean;
+  there    text := build_published(NEW.run_id, NEW.id);
   -- What people read. A title has no full stop.
   reason   text := left(coalesce(
     CASE WHEN jsonb_typeof(NEW.problem -> 'detail') = 'string' THEN nullif(btrim(NEW.problem ->> 'detail'), '') END,
     CASE WHEN jsonb_typeof(NEW.problem -> 'title') = 'string' THEN nullif(btrim(NEW.problem ->> 'title'), '') END), 500);
 BEGIN
-  SELECT r.org_id, left(r.name, 200) INTO the_org, the_name FROM run r WHERE r.id = NEW.run_id;
-  IF the_org IS NULL THEN
+  SELECT r.org_id, r.course_id, left(r.name, 200) INTO the_org, the_course, the_name FROM run r WHERE r.id = NEW.run_id;
+  IF NOT FOUND THEN
+    the_course := NEW.course_id;
     SELECT c.org_id INTO the_org FROM course c WHERE c.id = NEW.course_id;
   END IF;
 
-  again := again AND CASE NEW.kind
-    WHEN 'revision.build' THEN role_has(NEW.created_by, 'revision.append', NEW.run_id, (SELECT r.course_id FROM run r WHERE r.id = NEW.run_id), the_org)
-    WHEN 'qb.build'       THEN role_has(NEW.created_by, 'qb.write', NULL, NEW.course_id, the_org)
-    ELSE false END
-    -- It was published, and someone forgot finish_job(). To upload again would not help.
-    AND NOT EXISTS (SELECT 1 FROM run r, jsonb_array_elements(r.revisions) v
-                     WHERE r.id = NEW.run_id AND starts_with(v ->> 's3_prefix', format('runs/%s/%s-', r.id, NEW.id)));
+  again := CASE NEW.kind
+    -- If it was published, someone forgot finish_job(). To upload again would not help.
+    WHEN 'revision.build' THEN there IS DISTINCT FROM 'this'
+                               AND role_has(NEW.created_by, 'revision.append', NEW.run_id, the_course, the_org)
+    -- An author of any Run of the Course may write its question bank (docs/data-model.md).
+    WHEN 'qb.build' THEN role_has(NEW.created_by, 'qb.write', NULL, the_course, the_org)
+                      OR EXISTS (SELECT 1 FROM run r WHERE r.course_id = the_course
+                                    AND role_has(NEW.created_by, 'qb.write', r.id, the_course, the_org))
+    ELSE false END;
 
   -- The system did it, so there is no actor. The object is what the Job was about, if any.
   INSERT INTO audit_event (action, object_type, object_id, org_id, run_id, detail)
@@ -755,7 +782,9 @@ BEGIN
       CASE WHEN the_name IS NOT NULL THEN ' for "' || the_name || '"' END,
       ' was not published.',
       ' ' || reason || CASE WHEN reason ~ '[.!?]$' THEN '' ELSE '.' END,
-      CASE WHEN NEW.upload_id IS NOT NULL THEN ' To try again, upload the file once more.' ELSE ' Please try again.' END,
+      CASE WHEN there = 'newer' THEN ' A version that was sent later is published already, so there is nothing to do.'
+           WHEN NEW.upload_id IS NOT NULL THEN ' To try again, upload the file once more.'
+           WHEN NEW.kind = 'qb.build' THEN ' Please try again.' END,
       ' (Job ', NEW.id, ')'));
     RETURN NULL;
   END IF;
@@ -1176,19 +1205,14 @@ BEGIN
     RAISE EXCEPTION 'no-upload' USING ERRCODE = '55000';
   END IF;
   SELECT * INTO r FROM run WHERE id = j.run_id FOR NO KEY UPDATE;
+  -- These come before the next one: to build again would not help.
+  CASE build_published(r.id, j.id)
+    WHEN 'this' THEN RAISE EXCEPTION 'already-published' USING ERRCODE = '55000';
+    WHEN 'newer' THEN RAISE EXCEPTION 'newer-published' USING ERRCODE = '55000';
+    ELSE NULL;
+  END CASE;
   IF jsonb_array_length(r.revisions) IS DISTINCT FROM p_base THEN
     RAISE EXCEPTION 'revision-moved' USING ERRCODE = '55000';
-  END IF;
-
-  -- Someone forgot finish_job(), and the Job was tried again.
-  IF EXISTS (SELECT 1 FROM jsonb_array_elements(r.revisions) v
-              WHERE starts_with(v ->> 's3_prefix', format('runs/%s/%s-', r.id, j.id))) THEN
-    RAISE EXCEPTION 'already-published' USING ERRCODE = '55000';
-  END IF;
-
-  IF EXISTS (SELECT 1 FROM job n WHERE n.run_id = r.id AND n.kind = 'revision.build' AND n.status = 'succeeded'
-                AND (n.created_at, n.id) > (j.created_at, j.id)) THEN
-    RAISE EXCEPTION 'newer-published' USING ERRCODE = '55000';
   END IF;
 
   number := p_base + 1;

@@ -61,7 +61,7 @@ GRANT SELECT ON name TO commons_worker;
 
 CREATE FUNCTION pg_temp.build(p_ids text[], p_schedule jsonb DEFAULT '{}') RETURNS jsonb LANGUAGE sql AS $$
   SELECT jsonb_build_object('item_ids', to_jsonb(p_ids), 'schedule', p_schedule, 'manifest', jsonb_build_object('items',
-    (SELECT coalesce(jsonb_agg(jsonb_build_object('item_id', i, 'title', 'T', 'kind', 'page', 'path', i || '/', 'flags', '{"teaser": true}'::jsonb)), '[]') FROM unnest(p_ids) i)))
+    (SELECT coalesce(jsonb_agg(jsonb_build_object('item_id', i, 'title', 'T', 'kind', 'page', 'path', i || '/', 'flags', '{"teaser": true}'::jsonb, 'was', 'old/', 'was_in', 1)), '[]') FROM unnest(p_ids) i)))
 $$;
 CREATE FUNCTION pg_temp.publish(p_name text, p_base int, p_build jsonb, p_attempt int DEFAULT 1) RETURNS text LANGUAGE sql AS $$
   SELECT pg_temp.try(format('SELECT finish_job(%1$L, %2$s, jsonb_build_object(''rev_no'', publish_revision(%1$L, %2$s, %3$s, %4$L)), ''["w"]'')', id, p_attempt, p_base, p_build)) FROM name WHERE name = p_name
@@ -80,7 +80,7 @@ SELECT pg_temp.is_same('who may call ' || f, (
     FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a LEFT JOIN pg_roles r ON r.oid = a.grantee
    WHERE p.proname = f AND a.grantee <> p.proowner), want)
   FROM (VALUES ('build_input', 'commons_worker'), ('publish_revision', 'commons_worker'),
-               ('build_prefix', NULL), ('build_fault', NULL), ('job_failed', NULL)) v (f, want);
+               ('build_prefix', NULL), ('build_published', NULL), ('build_fault', NULL), ('job_failed', NULL)) v (f, want);
 
 SET LOCAL ROLE commons_worker;
 SELECT pg_temp.is_same('not taken yet, ' || f, pg_temp.try(format('SELECT * FROM %s', c)), 'job-not-yours')
@@ -103,18 +103,19 @@ SELECT pg_temp.is_same('bad build ' || b, pg_temp.publish('first', 0, b::jsonb),
   ('{"item_ids": [], "schedule": {}, "manifest": {"items": []}}', 'there are no items'),
   ('{"item_ids": [null], "schedule": {}, "manifest": {"items": [{}]}}', 'an item id is not a string'),
   ('{"item_ids": [""], "schedule": {}, "manifest": {"items": [{}]}}', 'an item id is not a string'),
-  ('{"item_ids": ["a"], "schedule": {}, "manifest": {"items": [{}]}}', 'an item needs item_id, title, kind and path as text, and flags that are true or false'),
+  ('{"item_ids": ["a"], "schedule": {}, "manifest": {"items": [{}]}}', 'an item needs item_id, title, kind and path as text, flags that are true or false, and no other field than was and was_in'),
   ('{"item_ids": ["a", "b"], "schedule": {}, "manifest": {"items": [{"item_id": "a", "title": "", "kind": "", "path": "", "flags": {}}, {"item_id": "a", "title": "", "kind": "", "path": "", "flags": {}}]}}', 'item_ids and manifest.items differ'),
   ('{"item_ids": ["a", "a"], "schedule": {}, "manifest": {"items": [{"item_id": "a", "title": "", "kind": "", "path": "", "flags": {}}, {"item_id": "a", "title": "", "kind": "", "path": "", "flags": {}}]}}', 'item_ids and manifest.items differ')) v (b, want);
 SELECT pg_temp.is_same('bad item ' || i, pg_temp.publish('first', 0, jsonb_set(pg_temp.build('{a}'), '{manifest,items,0}', pg_temp.build('{a}') #> '{manifest,items,0}' || i::jsonb)),
-    'bad-build: an item needs item_id, title, kind and path as text, and flags that are true or false') FROM (VALUES ('{"item_id": 5}'), ('{"title": 5}'), ('{"path": null}'), ('{"flags": "hidden"}'), ('{"flags": {"hidden": "true"}}'), ('{"flags": {"hidden": [true]}}'), ('{"flags": {"hidden": []}}')) v (i);
-SELECT pg_temp.is_same('bad key ' || i, pg_temp.publish('first', 0, jsonb_set(pg_temp.build('{a}'), '{manifest,items,0}', pg_temp.build('{a}') #> '{manifest,items,0}' || i::jsonb)),
-    'bad-build: a key of the manifest has other characters than a to z and _') FROM (VALUES ('{"Title": 5}'), ('{"flags": {"Hidden": true}}')) v (i);
+    'bad-build: an item needs item_id, title, kind and path as text, flags that are true or false, and no other field than was and was_in') FROM (VALUES ('{"item_id": 5}'), ('{"title": 5}'), ('{"path": null}'), ('{"flags": "hidden"}'), ('{"flags": {"hidden": "true"}}'), ('{"flags": {"hidden": [true]}}'), ('{"flags": {"hidden": []}}'), ('{"flags": {"hiden": true}}'), ('{"flags": {"Hidden": true}}'),
+      ('{"Title": 5}'), ('{"was": 5}'), ('{"was": null}'), ('{"was_in": "1"}'), ('{"was_in": 1.5}'), ('{"was_in": -1}'), ('{"id": "x"}')) v (i);
+SELECT pg_temp.is_same('bad key', pg_temp.publish('first', 0, jsonb_set(pg_temp.build('{a}'), '{manifest,Items}', '5')),
+    'bad-build: a key of the manifest has other characters than a to z and _');
 SELECT pg_temp.is_same('bad path ' || i, pg_temp.publish('first', 0, jsonb_set(pg_temp.build('{a,b}'), '{manifest,items,0,path}', to_jsonb(i))),
     'bad-build: a path is empty, or not inside the course') FROM unnest(ARRAY['', '/', '/x', '../x', 'x/../y/', 'x/..', './x', 'x//y', 'x//']) i;
 SELECT pg_temp.is_same('path ' || i, pg_temp.publish('first', 0, jsonb_set(pg_temp.build('{a,b,b-c}'), '{manifest,items,0,path}', to_jsonb(i))),
     'bad-build: a path is there twice, or inside of another') FROM unnest(ARRAY['b', 'b/', 'b/x', 'b/x/y/', 'b-c/x']) i;
-SELECT pg_temp.is_same('too large', pg_temp.publish('first', 0, pg_temp.build('{a}') || jsonb_build_object('x', repeat('x', 4000000))), 'bad-build: it is larger than 4 MB');
+SELECT pg_temp.is_same('too large', pg_temp.publish('first', 0, pg_temp.build('{a}') || jsonb_build_object('x', repeat('अ', 1400000))), 'bad-build: it is larger than 4 MB');
 SELECT pg_temp.is_same('bad schedule ' || s, pg_temp.publish('first', 0, pg_temp.build('{a}', s::jsonb)), 'bad-build: the schedule' || want) FROM (VALUES
   ('{"b": {}}', ' has an item that is not in item_ids'),
   ('{"a": 1}', ' of a is not an object'),
@@ -168,7 +169,12 @@ SELECT pg_temp.is_same('after the refusal', pg_temp.state() || (SELECT ' ' || st
 -- An upload that was sent before the last one does not come back.
 SAVEPOINT older;
 UPDATE job SET created_at = now() - interval '20 days' WHERE id = (SELECT id FROM name WHERE name = 'drops');
-SELECT pg_temp.is_same('older than the last', pg_temp.publish('drops', 3, pg_temp.build('{a,c}')), 'newer-published');
+SELECT pg_temp.is_same('older than the last, base ' || b, pg_temp.publish('drops', b, pg_temp.build('{a,c}')), 'newer-published') FROM generate_series(2, 3) b;
+UPDATE job SET status = 'processing', finished_at = NULL WHERE status = 'succeeded' AND run_id = '00000000-0000-0000-0000-0000000000c1';
+SELECT pg_temp.is_same('and finish_job() was forgotten', pg_temp.publish('drops', 3, pg_temp.build('{a,c}')), 'newer-published');
+SELECT fail_job(id, 1, '{"title": "Too late"}') FROM name WHERE name = 'drops';
+SELECT pg_temp.is_same('told of an older one', (SELECT replace(text, name.id::text, 'ID') FROM notice JOIN name ON text LIKE '%' || name.id || '%' WHERE name.name = 'drops'),
+  'Your new version of the course for "Jan" was not published. Too late. A version that was sent later is published already, so there is nothing to do. (Job ID)');
 ROLLBACK TO older;
 
 -- Without finish_job(), the same Job does not publish again.
@@ -198,7 +204,7 @@ SELECT pg_temp.is_same('a long problem', (SELECT length((detail -> 'problem')::t
 SELECT pg_temp.is_same('told of ' || name, pg_temp.told(id), want) FROM name JOIN (VALUES ('fails', ''), ('drops', 'Author run t t'), ('forge', 'Author run t t')) v (name, want) USING (name);
 SELECT pg_temp.is_same('the Notice', (SELECT replace(text, name.id::text, 'ID') FROM notice JOIN name ON text LIKE '%' || name.id || '%' WHERE name.name = v.name), want) FROM (VALUES
   ('drops', 'Your new version of the course for "Jan" was not published. The file has no manifest. To try again, upload the file once more. (Job ID)'),
-  ('forge', 'Your new version of the course for "Jan" was not published. Internal error. Please try again. (Job ID)')) v (name, want);
+  ('forge', 'Your new version of the course for "Jan" was not published. Internal error. (Job ID)')) v (name, want);
 
 -- What nobody can start again goes to the admins: those of the Org, or of the platform.
 CREATE TEMP TABLE lost (name text PRIMARY KEY, kind text, run uuid, course uuid, want text, id uuid DEFAULT gen_random_uuid());
@@ -207,6 +213,8 @@ INSERT INTO lost (name, kind, run, course, want) VALUES
   ('org without an admin', 'run.purge', '00000000-0000-0000-0000-0000000000c2', NULL, 'Platform run t t'),
   ('course', 'repo.create', NULL, '00000000-0000-0000-0000-0000000000b1', 'Admin course t f'),
   ('system', 'user.erasure', NULL, NULL, 'Platform f f'),
+  ('bank, by the author of a run', 'qb.build', NULL, '00000000-0000-0000-0000-0000000000b1', 'Author course t f'),
+  ('bank of another course', 'qb.build', NULL, '00000000-0000-0000-0000-0000000000b2', 'Platform course t f'),
   ('build of one with no right', 'revision.build', '00000000-0000-0000-0000-0000000000c2', NULL, 'Platform run t t'),
   ('build of one who is gone', 'revision.build', '00000000-0000-0000-0000-0000000000c1', NULL, 'Admin run t t'),
   ('build of nobody', 'revision.build', '00000000-0000-0000-0000-0000000000c1', NULL, 'Admin run t t');
@@ -216,7 +224,7 @@ SET LOCAL session_replication_role = replica;
 UPDATE job SET updated_at = now() - interval '1 hour' FROM lost WHERE job.id = lost.id;
 SET LOCAL session_replication_role = origin;
 SET LOCAL ROLE commons_worker;
-SELECT pg_temp.is_same('lost', requeue_lost_jobs('{"title": "The worker stopped."}')::text, '7');
+SELECT pg_temp.is_same('lost', requeue_lost_jobs('{"title": "The worker stopped."}')::text, '9');
 RESET ROLE;
 SELECT pg_temp.is_same('told of ' || name, pg_temp.told(id), want) FROM lost;
 SELECT pg_temp.is_same('in the audit', (SELECT concat_ws(' ', detail ->> 'kind', detail ->> 'attempts', detail -> 'problem' ->> 'title', detail ->> 'created_by') FROM audit_event

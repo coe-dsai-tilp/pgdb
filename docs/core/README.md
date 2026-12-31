@@ -88,14 +88,14 @@ a Job that another one has taken since. After the third try a Job is `failed`.
 worker asks the database, which has the truth about each Job. A queue in front can be
 added later without changing these functions _(assumed)_.
 
-When a Job fails for good, whichever way, a trigger writes the audit event `job.fail` and
+When the status of a Job becomes `failed`, a trigger writes the audit event `job.fail` and
 a Notice of kind `incident`. The Notice goes to the starter of a build, who can upload
 again. For the other kinds, or if the starter may no longer do that, it goes to the admins of the
 Org, or to the platform admins if there is no Org or it has no active admin. If there are
 none either, only the audit event is left. What the starter reads is the `detail` of the
 problem, or else its `title`: write it for them. The audit event holds the problem, cut
 to its text if it is over 10,000 characters. It has no trace, which stays in the log of the
-worker.
+worker. An audit event cannot be changed, so put no personal data into the problem.
 
 ## Building a course
 
@@ -117,7 +117,7 @@ It refuses with one of these messages:
 |---------|---------|
 | `revision-moved` | There is a new revision since step 1. Begin again from there |
 | `item ids in use` | The build drops items that learners have used. `DETAIL` has their ids |
-| `newer-published` | An upload that was sent later is published already. Fail the Job for good, and say so |
+| `newer-published` | An upload that was sent later is published already. Fail the Job for good. The Notice says it |
 | `already-published` | This Job has a revision, and `finish_job()` was not called |
 | `needs-read-committed` | The transaction has another isolation level, and could miss what a learner did just now |
 | `bad-build` | The build is not whole, or a date cannot be read. `DETAIL` says what. An error of the worker |
@@ -141,6 +141,8 @@ It refuses with one of these messages:
 - A Run in any status takes a new revision, as with the dates. commons has no rule _(assumed)_.
 - `docs/data-model.md` wants `source_repo` and `source_commit` in the revision of a ZIP as
   well. They are missing, as nothing commits an upload to the forge yet.
+- An item can have the fields that `api` knows today, and no others. A new one needs a
+  migration first.
 - The form of the item ids is not checked, because it is a setting. The worker makes them.
 
 ## Set up and check
