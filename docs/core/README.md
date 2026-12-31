@@ -117,6 +117,7 @@ It refuses with one of these messages:
 |---------|---------|
 | `revision-moved` | There is a new revision since step 1. Begin again from there |
 | `item ids in use` | The build drops items that learners have used. `DETAIL` has their ids |
+| `newer-published` | An upload that was sent later is published already. Fail the Job for good, and say so |
 | `already-published` | This Job has a revision, and `finish_job()` was not called |
 | `needs-read-committed` | The transaction has another isolation level, and could miss what a learner did just now |
 | `bad-build` | The build is not whole, or a date cannot be read. `DETAIL` says what. An error of the worker |
@@ -135,6 +136,9 @@ It refuses with one of these messages:
 - Nobody removes the files of failed tries under `runs/<run>/` yet. They are not public.
 - The API checks the rights of the author when the build is asked for. If they end during
   the build, it is still published, in the name of that author _(assumed)_.
+- If a Run is opened to the public during the build, its public address has no files until
+  that Job has run.
+- A Run in any status takes a new revision, as with the dates. commons has no rule _(assumed)_.
 - `docs/data-model.md` wants `source_repo` and `source_commit` in the revision of a ZIP as
   well. They are missing, as nothing commits an upload to the forge yet.
 - The form of the item ids is not checked, because it is a setting. The worker makes them.

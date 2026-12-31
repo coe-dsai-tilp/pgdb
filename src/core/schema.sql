@@ -168,6 +168,10 @@ DECLARE
   k     text;
   v     jsonb;
 BEGIN
+  -- A Run holds 256 MB of revisions, and none can be removed. A manifest.json has at most 1 MB.
+  IF length(p_build::text) > 4000000 THEN
+    RETURN 'it is larger than 4 MB';
+  END IF;
   IF jsonb_typeof(p_build -> 'item_ids') IS DISTINCT FROM 'array'
      OR jsonb_typeof(p_build -> 'schedule') IS DISTINCT FROM 'object'
      OR jsonb_typeof(items) IS DISTINCT FROM 'array' THEN
@@ -200,9 +204,14 @@ BEGIN
     RETURN 'a key of the manifest has other characters than a to z and _';
   END IF;
   -- The path decides which item a file belongs to, and so who may read it.
-  IF EXISTS (SELECT 1 FROM jsonb_array_elements(items) i GROUP BY rtrim(i ->> 'path', '/')
-             HAVING count(*) > 1 OR rtrim(i ->> 'path', '/') ~ '^(/|$)|(^|/)\.\.?(/|$)') THEN
-    RETURN 'a path is empty, there twice, or not inside the course';
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(items) i WHERE i ->> 'path' ~ '^(/|$)|//|(^|/)\.\.?(/|$)') THEN
+    RETURN 'a path is empty, or not inside the course';
+  END IF;
+  -- In this order whatever is inside of a folder comes right after it.
+  IF EXISTS (SELECT 1 FROM (SELECT p, lag(p) OVER (ORDER BY p COLLATE "C") AS before
+                              FROM (SELECT rtrim(i ->> 'path', '/') || '/' AS p FROM jsonb_array_elements(items) i) x) y
+              WHERE starts_with(p, before)) THEN
+    RETURN 'a path is there twice, or inside of another';
   END IF;
   FOR id, entry IN SELECT * FROM jsonb_each(p_build -> 'schedule') LOOP
     IF id <> ALL (ids) THEN
@@ -711,7 +720,7 @@ DECLARE
     CASE WHEN jsonb_typeof(NEW.problem -> 'detail') = 'string' THEN nullif(btrim(NEW.problem ->> 'detail'), '') END,
     CASE WHEN jsonb_typeof(NEW.problem -> 'title') = 'string' THEN nullif(btrim(NEW.problem ->> 'title'), '') END), 500);
 BEGIN
-  SELECT r.org_id, r.name INTO the_org, the_name FROM run r WHERE r.id = NEW.run_id;
+  SELECT r.org_id, left(r.name, 200) INTO the_org, the_name FROM run r WHERE r.id = NEW.run_id;
   IF the_org IS NULL THEN
     SELECT c.org_id INTO the_org FROM course c WHERE c.id = NEW.course_id;
   END IF;
@@ -719,7 +728,10 @@ BEGIN
   again := again AND CASE NEW.kind
     WHEN 'revision.build' THEN role_has(NEW.created_by, 'revision.append', NEW.run_id, (SELECT r.course_id FROM run r WHERE r.id = NEW.run_id), the_org)
     WHEN 'qb.build'       THEN role_has(NEW.created_by, 'qb.write', NULL, NEW.course_id, the_org)
-    ELSE false END;
+    ELSE false END
+    -- It was published, and someone forgot finish_job(). To upload again would not help.
+    AND NOT EXISTS (SELECT 1 FROM run r, jsonb_array_elements(r.revisions) v
+                     WHERE r.id = NEW.run_id AND starts_with(v ->> 's3_prefix', format('runs/%s/%s-', r.id, NEW.id)));
 
   -- The system did it, so there is no actor. The object is what the Job was about, if any.
   INSERT INTO audit_event (action, object_type, object_id, org_id, run_id, detail)
@@ -1172,6 +1184,11 @@ BEGIN
   IF EXISTS (SELECT 1 FROM jsonb_array_elements(r.revisions) v
               WHERE starts_with(v ->> 's3_prefix', format('runs/%s/%s-', r.id, j.id))) THEN
     RAISE EXCEPTION 'already-published' USING ERRCODE = '55000';
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM job n WHERE n.run_id = r.id AND n.kind = 'revision.build' AND n.status = 'succeeded'
+                AND (n.created_at, n.id) > (j.created_at, j.id)) THEN
+    RAISE EXCEPTION 'newer-published' USING ERRCODE = '55000';
   END IF;
 
   number := p_base + 1;

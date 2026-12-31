@@ -111,7 +111,10 @@ SELECT pg_temp.is_same('bad item ' || i, pg_temp.publish('first', 0, jsonb_set(p
 SELECT pg_temp.is_same('bad key ' || i, pg_temp.publish('first', 0, jsonb_set(pg_temp.build('{a}'), '{manifest,items,0}', pg_temp.build('{a}') #> '{manifest,items,0}' || i::jsonb)),
     'bad-build: a key of the manifest has other characters than a to z and _') FROM (VALUES ('{"Title": 5}'), ('{"flags": {"Hidden": true}}')) v (i);
 SELECT pg_temp.is_same('bad path ' || i, pg_temp.publish('first', 0, jsonb_set(pg_temp.build('{a,b}'), '{manifest,items,0,path}', to_jsonb(i))),
-    'bad-build: a path is empty, there twice, or not inside the course') FROM unnest(ARRAY['', '/', '/x', '../x', 'x/../y/', 'x/..', './x', 'b', 'b/']) i;
+    'bad-build: a path is empty, or not inside the course') FROM unnest(ARRAY['', '/', '/x', '../x', 'x/../y/', 'x/..', './x', 'x//y', 'x//']) i;
+SELECT pg_temp.is_same('path ' || i, pg_temp.publish('first', 0, jsonb_set(pg_temp.build('{a,b,b-c}'), '{manifest,items,0,path}', to_jsonb(i))),
+    'bad-build: a path is there twice, or inside of another') FROM unnest(ARRAY['b', 'b/', 'b/x', 'b/x/y/', 'b-c/x']) i;
+SELECT pg_temp.is_same('too large', pg_temp.publish('first', 0, pg_temp.build('{a}') || jsonb_build_object('x', repeat('x', 4000000))), 'bad-build: it is larger than 4 MB');
 SELECT pg_temp.is_same('bad schedule ' || s, pg_temp.publish('first', 0, pg_temp.build('{a}', s::jsonb)), 'bad-build: the schedule' || want) FROM (VALUES
   ('{"b": {}}', ' has an item that is not in item_ids'),
   ('{"a": 1}', ' of a is not an object'),
@@ -162,10 +165,19 @@ SELECT pg_temp.is_same('an item in use', pg_temp.publish('drops', 3, pg_temp.bui
 RESET ROLE;
 SELECT pg_temp.is_same('after the refusal', pg_temp.state() || (SELECT ' ' || status FROM job JOIN name USING (id) WHERE name = 'drops'), '3 3 3 3 processing');
 
+-- An upload that was sent before the last one does not come back.
+SAVEPOINT older;
+UPDATE job SET created_at = now() - interval '20 days' WHERE id = (SELECT id FROM name WHERE name = 'drops');
+SELECT pg_temp.is_same('older than the last', pg_temp.publish('drops', 3, pg_temp.build('{a,c}')), 'newer-published');
+ROLLBACK TO older;
+
 -- Without finish_job(), the same Job does not publish again.
 SAVEPOINT forgot;
 UPDATE job SET status = 'processing', finished_at = NULL, attempts = 2 WHERE id = (SELECT id FROM name WHERE name = 'late');
 SELECT pg_temp.is_same('published before', pg_temp.publish('late', 3, pg_temp.build('{a,c}'), 2), 'already-published');
+SELECT fail_job(id, 2, '{"title": "Forgot"}') FROM name WHERE name = 'late';
+SELECT pg_temp.is_same('told of a published one', (SELECT string_agg(u.display_name, ',') FROM notice n JOIN app_user u ON u.id = n.user_id
+  WHERE n.text LIKE '%' || name.id || '%'), 'Admin') FROM name WHERE name = 'late';
 ROLLBACK TO forgot;
 
 -- Failed Jobs. A try that is made again tells nobody.
