@@ -153,6 +153,146 @@ END $$;
 
 
 --
+-- Name: build_fault(jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.build_fault(p_build jsonb) RETURNS text
+    LANGUAGE plpgsql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $_$
+DECLARE
+  items jsonb := p_build -> 'manifest' -> 'items';
+  ids   text[];
+  id    text;
+  entry jsonb;
+  k     text;
+  v     jsonb;
+BEGIN
+  -- A Run holds 256 MB of revisions, and none can be removed. A manifest.json has at most 1 MB.
+  IF octet_length(p_build::text) > 4000000 THEN
+    RETURN 'it is larger than 4 MB';
+  END IF;
+  IF jsonb_typeof(p_build -> 'item_ids') IS DISTINCT FROM 'array'
+     OR jsonb_typeof(p_build -> 'schedule') IS DISTINCT FROM 'object'
+     OR jsonb_typeof(items) IS DISTINCT FROM 'array' THEN
+    RETURN 'item_ids, schedule or manifest.items is missing';
+  END IF;
+  IF jsonb_array_length(items) = 0 THEN
+    RETURN 'there are no items';
+  END IF;
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(p_build -> 'item_ids') i WHERE jsonb_typeof(i) <> 'string' OR i = '""') THEN
+    RETURN 'an item id is not a string';
+  END IF;
+  -- One field of another type, and the API cannot read the revision at all, or no later
+  -- build can number its items. A new field needs a migration.
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(items) i
+              WHERE jsonb_typeof(i) <> 'object'
+                 OR EXISTS (SELECT 1 FROM unnest(ARRAY['item_id', 'title', 'kind', 'path']) f
+                             WHERE jsonb_typeof(i -> f) IS DISTINCT FROM 'string')
+                 OR jsonb_typeof(i -> 'flags') IS DISTINCT FROM 'object'
+                 OR jsonb_path_exists(i, 'strict $.flags.* ? (@.type() != "boolean")')
+                 OR (i -> 'flags') - ARRAY['teaser', 'preview', 'hidden'] <> '{}'
+                 OR i - ARRAY['item_id', 'title', 'kind', 'path', 'flags', 'was', 'was_in'] <> '{}'
+                 OR jsonb_typeof(i -> 'was') <> 'string'
+                 OR jsonb_typeof(i -> 'was_in') <> 'number' OR i ->> 'was_in' !~ '^\d{1,9}$') THEN
+    RETURN 'an item needs item_id, title, kind and path as text, flags that are true or false, and no other field than was and was_in';
+  END IF;
+  ids := ARRAY(SELECT jsonb_array_elements_text(p_build -> 'item_ids') ORDER BY 1);
+  IF ids IS DISTINCT FROM ARRAY(SELECT DISTINCT i ->> 'item_id' FROM jsonb_array_elements(items) i ORDER BY 1)
+     OR cardinality(ids) <> jsonb_array_length(items) THEN
+    RETURN 'item_ids and manifest.items differ';
+  END IF;
+  -- Go reads "Items" as items.
+  IF EXISTS (SELECT 1 FROM jsonb_object_keys(p_build -> 'manifest') name WHERE name !~ '^[a-z_]+$') THEN
+    RETURN 'a key of the manifest has other characters than a to z and _';
+  END IF;
+  -- The path decides which item a file belongs to, and so who may read it.
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(items) i WHERE i ->> 'path' ~ '^(/|$)|//|(^|/)\.\.?(/|$)') THEN
+    RETURN 'a path is empty, or not inside the course';
+  END IF;
+  -- In this order whatever is inside of a folder comes right after it.
+  IF EXISTS (SELECT 1 FROM (SELECT p, lag(p) OVER (ORDER BY p COLLATE "C") AS before
+                              FROM (SELECT rtrim(i ->> 'path', '/') || '/' AS p FROM jsonb_array_elements(items) i) x) y
+              WHERE starts_with(p, before)) THEN
+    RETURN 'a path is there twice, or inside of another';
+  END IF;
+  FOR id, entry IN SELECT * FROM jsonb_each(p_build -> 'schedule') LOOP
+    IF id <> ALL (ids) THEN
+      RETURN 'the schedule has an item that is not in item_ids';
+    END IF;
+    IF jsonb_typeof(entry) <> 'object' THEN
+      RETURN 'the schedule of ' || id || ' is not an object';
+    END IF;
+    FOR k, v IN SELECT * FROM jsonb_each(entry) LOOP
+      IF k NOT IN ('starts_at', 'ends_at') OR jsonb_typeof(v) NOT IN ('string', 'null')
+         OR v #>> '{}' !~ '^\d{4}-\d\d-\d\dT([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,9})?(Z|[+-](0\d|1[0-5]):[0-5]\d)$'
+         OR NOT pg_input_is_valid(v #>> '{}', 'timestamptz') THEN
+        RETURN 'the schedule of ' || id || ' has a date that cannot be read';
+      END IF;
+    END LOOP;
+    IF (entry ->> 'ends_at')::timestamptz <= (entry ->> 'starts_at')::timestamptz THEN
+      RETURN 'the schedule of ' || id || ' ends before it starts';
+    END IF;
+  END LOOP;
+  RETURN NULL;
+END $_$;
+
+
+--
+-- Name: build_input(uuid, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.build_input(p_job uuid, p_attempt integer) RETURNS TABLE(run_id uuid, run_short text, run_status text, access_mode text, access_audience text, revisions jsonb, s3_prefix text, upload_key text, upload_sha256 text, upload_bytes bigint)
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+  RETURN QUERY
+  SELECT r.id, c.code || '-' || r.code, r.status, r.access_mode, r.access_audience, r.revisions,
+         build_prefix(r.id, j.id, j.attempts), u.s3_key, u.sha256, u.size_bytes
+    FROM job j
+    JOIN run r ON r.id = j.run_id
+    JOIN course c ON c.id = r.course_id
+    LEFT JOIN upload u ON u.id = j.upload_id AND u.run_id = r.id AND u.status = 'complete'
+   WHERE j.id = p_job AND j.attempts = p_attempt AND j.status = 'processing' AND j.kind = 'revision.build';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'job-not-yours' USING ERRCODE = '55000';
+  END IF;
+END $$;
+
+
+--
+-- Name: build_prefix(uuid, uuid, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.build_prefix(p_run uuid, p_job uuid, p_attempt integer) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+  SELECT format('runs/%s/%s-%s/', p_run, p_job, p_attempt)
+$$;
+
+
+--
+-- Name: build_published(uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.build_published(p_run uuid, p_job uuid) RETURNS text
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+  SELECT CASE WHEN o.id = j.id THEN 'this' ELSE 'newer' END
+    FROM job j
+    JOIN job o ON o.run_id = p_run AND o.kind = 'revision.build' AND (o.created_at, o.id) >= (j.created_at, j.id)
+    JOIN run r ON r.id = p_run
+   CROSS JOIN LATERAL jsonb_array_elements(r.revisions) v
+   WHERE j.id = p_job AND starts_with(v ->> 's3_prefix', format('runs/%s/%s-', p_run, o.id))
+   ORDER BY o.id = j.id DESC
+   LIMIT 1
+$$;
+
+
+--
 -- Name: caller_ready(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -586,6 +726,89 @@ END $$;
 
 
 --
+-- Name: job_failed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.job_failed() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $_$
+DECLARE
+  the_org  uuid;
+  the_name text;
+  the_course uuid := NEW.course_id;
+  again    boolean;
+  there    text := build_published(NEW.run_id, NEW.id);
+  -- What people read. A title has no full stop.
+  reason   text := left(coalesce(
+    CASE WHEN jsonb_typeof(NEW.problem -> 'detail') = 'string' THEN nullif(btrim(NEW.problem ->> 'detail'), '') END,
+    CASE WHEN jsonb_typeof(NEW.problem -> 'title') = 'string' THEN nullif(btrim(NEW.problem ->> 'title'), '') END), 500);
+BEGIN
+  SELECT r.org_id, r.course_id, left(r.name, 200) INTO the_org, the_course, the_name FROM run r WHERE r.id = NEW.run_id;
+  IF NOT FOUND THEN
+    the_course := NEW.course_id;
+    SELECT c.org_id INTO the_org FROM course c WHERE c.id = NEW.course_id;
+  END IF;
+
+  again := CASE NEW.kind
+    -- If it was published, someone forgot finish_job(). To upload again would not help.
+    WHEN 'revision.build' THEN there IS DISTINCT FROM 'this'
+                               AND role_has(NEW.created_by, 'revision.append', NEW.run_id, the_course, the_org)
+    -- An author of any Run of the Course may write its question bank (docs/data-model.md).
+    WHEN 'qb.build' THEN role_has(NEW.created_by, 'qb.write', NULL, the_course, the_org)
+                      OR EXISTS (SELECT 1 FROM run r WHERE r.course_id = the_course
+                                    AND role_has(NEW.created_by, 'qb.write', r.id, the_course, the_org))
+    ELSE false END;
+
+  -- The system did it, so there is no actor. The object is what the Job was about, if any.
+  INSERT INTO audit_event (action, object_type, object_id, org_id, run_id, detail)
+  VALUES ('job.fail',
+          CASE WHEN NEW.run_id IS NOT NULL THEN 'run' WHEN NEW.course_id IS NOT NULL THEN 'course' END,
+          coalesce(NEW.run_id, NEW.course_id), the_org, NEW.run_id,
+          jsonb_build_object('job', NEW.id, 'kind', NEW.kind, 'created_by', NEW.created_by, 'attempts', NEW.attempts, 'problem',
+            -- It can never be deleted, so a very long one is cut.
+            CASE WHEN length(NEW.problem::text) <= 10000 THEN NEW.problem ELSE jsonb_build_object('title', reason) END));
+
+  -- The build may have written public files, and the Run may be closed or taken down since.
+  IF NEW.kind = 'revision.build' AND NEW.run_id IS NOT NULL THEN
+    INSERT INTO job (kind, created_by, run_id, params)
+    VALUES ('run.rebuild_public', NEW.created_by, NEW.run_id, '{"cause": "revision failed"}');
+  END IF;
+
+  IF again THEN
+    INSERT INTO notice (user_id, kind, text)
+    VALUES (NEW.created_by, 'incident', concat(
+      CASE NEW.kind WHEN 'revision.build' THEN 'Your new version of the course' ELSE 'Your new version of the question bank' END,
+      CASE WHEN the_name IS NOT NULL THEN ' for "' || the_name || '"' END,
+      ' was not published.',
+      ' ' || reason || CASE WHEN reason ~ '[.!?]$' THEN '' ELSE '.' END,
+      CASE WHEN there = 'newer' THEN ' A version that was sent later is published already, so there is nothing to do.'
+           WHEN NEW.upload_id IS NOT NULL THEN ' To try again, upload the file once more.'
+           WHEN NEW.kind = 'qb.build' THEN ' Please try again.' END,
+      ' (Job ', NEW.id, ')'));
+    RETURN NULL;
+  END IF;
+
+  WITH admin AS (
+    SELECT DISTINCT g.user_id, ro.name
+      FROM role_grant g
+      JOIN role ro ON ro.id = g.role_id
+      JOIN app_user u ON u.id = g.user_id AND u.status = 'active'
+     WHERE ((ro.name = 'org_admin' AND g.scope_type = 'org' AND g.scope_id = the_org)
+         OR (ro.name = 'platform_admin' AND g.scope_type = 'platform'))
+       AND g.valid_from <= now() AND (g.valid_to IS NULL OR g.valid_to > now())
+  )
+  INSERT INTO notice (user_id, kind, text)
+  SELECT a.user_id, 'incident', concat('The Job ', NEW.kind,
+         CASE WHEN the_name IS NOT NULL THEN ' for "' || the_name || '"' END,
+         ' failed, and it does not start again by itself. An operator has to look at it. (Job ', NEW.id, ')')
+    FROM admin a
+   WHERE a.name = 'org_admin' OR NOT EXISTS (SELECT 1 FROM admin o WHERE o.name = 'org_admin');
+  RETURN NULL;
+END $_$;
+
+
+--
 -- Name: keep_job(uuid, integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -945,6 +1168,75 @@ BEGIN
   INSERT INTO notice (user_id, kind, text)
   SELECT e.user_id, 'run', p_text FROM enrolment e
    WHERE e.run_id = p_run AND e.status NOT IN ('withdrawn', 'removed');
+END $$;
+
+
+--
+-- Name: publish_revision(uuid, integer, integer, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.publish_revision(p_job uuid, p_attempt integer, p_base integer, p_build jsonb) RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  j      job%ROWTYPE;
+  r      run%ROWTYPE;
+  sha    text;
+  fault  text := build_fault(p_build);
+  number int;
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'needs-read-committed' USING ERRCODE = '55000';
+  END IF;
+  SELECT * INTO j FROM job
+   WHERE id = p_job AND attempts = p_attempt AND status = 'processing' AND kind = 'revision.build'
+     FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'job-not-yours' USING ERRCODE = '55000';
+  END IF;
+  IF fault IS NOT NULL THEN
+    RAISE EXCEPTION 'bad-build' USING ERRCODE = '22023', DETAIL = fault;
+  END IF;
+  SELECT u.sha256 INTO sha FROM upload u
+   WHERE u.id = j.upload_id AND u.run_id = j.run_id AND u.status = 'complete';
+  IF NOT FOUND THEN
+    -- A build from the forge needs its commit in the revision, which is not written yet.
+    RAISE EXCEPTION 'no-upload' USING ERRCODE = '55000';
+  END IF;
+  SELECT * INTO r FROM run WHERE id = j.run_id FOR NO KEY UPDATE;
+  -- These come before the next one: to build again would not help.
+  CASE build_published(r.id, j.id)
+    WHEN 'this' THEN RAISE EXCEPTION 'already-published' USING ERRCODE = '55000';
+    WHEN 'newer' THEN RAISE EXCEPTION 'newer-published' USING ERRCODE = '55000';
+    ELSE NULL;
+  END CASE;
+  IF jsonb_array_length(r.revisions) IS DISTINCT FROM p_base THEN
+    RAISE EXCEPTION 'revision-moved' USING ERRCODE = '55000';
+  END IF;
+
+  number := p_base + 1;
+  UPDATE run SET current_rev = number, revisions = r.revisions || jsonb_build_array(jsonb_build_object(
+      'rev_no', number,
+      'at', to_char(now() AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD"T"HH24:MI:SS"+05:30"'),
+      'by', jsonb_build_object('id', j.created_by),
+      'note', j.params -> 'note',
+      'bundle_sha256', sha,
+      's3_prefix', build_prefix(r.id, j.id, j.attempts),
+      'manifest', p_build -> 'manifest',
+      'item_ids', p_build -> 'item_ids',
+      'schedule', p_build -> 'schedule',
+      'question_bank_id', j.params -> 'question_bank_id'))
+   WHERE id = r.id;
+  INSERT INTO audit_event (actor_user_id, action, object_type, object_id, org_id, run_id, detail)
+  VALUES (j.created_by, 'revision.append', 'run', r.id, r.org_id, r.id,
+          jsonb_build_object('rev_no', number, 'job', j.id));
+  -- The build wrote the public copy for the access that the Run had when it began. That can
+  -- have changed, and a Run that was taken down must not keep it. So this is always asked
+  -- for, and that Job looks at the Run as it is then. The old copy has to go as well.
+  INSERT INTO job (kind, created_by, run_id, params)
+  VALUES ('run.rebuild_public', j.created_by, r.id, jsonb_build_object('cause', 'revision', 'rev_no', number));
+  RETURN number;
 END $$;
 
 
@@ -1328,7 +1620,7 @@ CREATE TABLE public.audit_event (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 )
@@ -1352,7 +1644,7 @@ CREATE TABLE public.audit_event_2026_12 (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -1375,7 +1667,7 @@ CREATE TABLE public.audit_event_2027_01 (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -1398,7 +1690,7 @@ CREATE TABLE public.audit_event_2027_02 (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -1421,7 +1713,7 @@ CREATE TABLE public.audit_event_2027_03 (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -1444,7 +1736,7 @@ CREATE TABLE public.audit_event_2027_04 (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -1467,7 +1759,7 @@ CREATE TABLE public.audit_event_2027_05 (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -1490,7 +1782,7 @@ CREATE TABLE public.audit_event_2027_06 (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -1513,7 +1805,7 @@ CREATE TABLE public.audit_event_2027_07 (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -1536,7 +1828,7 @@ CREATE TABLE public.audit_event_2027_08 (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -1559,7 +1851,7 @@ CREATE TABLE public.audit_event_2027_09 (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -1582,7 +1874,7 @@ CREATE TABLE public.audit_event_2027_10 (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -1605,7 +1897,7 @@ CREATE TABLE public.audit_event_2027_11 (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -1628,7 +1920,7 @@ CREATE TABLE public.audit_event_2027_12 (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -1651,7 +1943,7 @@ CREATE TABLE public.audit_event_default (
     org_id uuid,
     run_id uuid,
     created_at timestamp with time zone DEFAULT now() CONSTRAINT audit_event_created_at_not_null NOT NULL,
-    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text]))),
+    CONSTRAINT audit_event_action_check CHECK ((action = ANY (ARRAY['user.create'::text, 'user.login'::text, 'user.onboard'::text, 'user.update'::text, 'user.identity_lock'::text, 'user.identity_correct'::text, 'user.suspend'::text, 'user.unsuspend'::text, 'user.read'::text, 'user.erasure_request'::text, 'user.erasure_cancel'::text, 'user.erase'::text, 'query.unbounded'::text, 'consent.grant'::text, 'consent.withdraw'::text, 'role.grant'::text, 'role.revoke'::text, 'role.create'::text, 'role.update'::text, 'org.update'::text, 'course.create'::text, 'course.update'::text, 'run.create'::text, 'run.update'::text, 'run.submit'::text, 'run.approve'::text, 'run.reject'::text, 'run.archive'::text, 'run.suspend'::text, 'run.restore'::text, 'run.move'::text, 'run.purge'::text, 'upload.create'::text, 'upload.complete'::text, 'upload.abort'::text, 'revision.append'::text, 'qb.append'::text, 'enrolment.create'::text, 'enrolment.reactivate'::text, 'enrolment.withdraw'::text, 'enrolment.remove'::text, 'certificate.issue'::text, 'setting.update'::text, 'audit.search'::text, 'certificate.revoke'::text, 'consent.read'::text, 'incident.open'::text, 'incident.close'::text, 'org.create'::text, 'revision.build'::text, 'qb.build'::text, 'enrolment.complete'::text, 'enrolment.certify'::text, 'notice.create'::text, 'job.fail'::text]))),
     CONSTRAINT audit_event_check CHECK (((object_type IS NULL) = (object_id IS NULL))),
     CONSTRAINT audit_event_object_type_check CHECK ((object_type = ANY (ARRAY['user'::text, 'consent'::text, 'role_grant'::text, 'role'::text, 'org'::text, 'course'::text, 'run'::text, 'upload'::text, 'question_bank'::text, 'enrolment'::text, 'certificate'::text, 'setting'::text])))
 );
@@ -3916,6 +4208,13 @@ CREATE TRIGGER idempotency_key_updated_at BEFORE UPDATE ON public.idempotency_ke
 
 
 --
+-- Name: job job_failed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER job_failed AFTER UPDATE OF status ON public.job FOR EACH ROW WHEN (((new.status = 'failed'::text) AND (old.status <> 'failed'::text))) EXECUTE FUNCTION public.job_failed();
+
+
+--
 -- Name: job job_set_updated_at; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -4342,4 +4641,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261227140000'),
     ('20261228150000'),
     ('20261230180000'),
-    ('20261230190000');
+    ('20261230190000'),
+    ('20261231180000');

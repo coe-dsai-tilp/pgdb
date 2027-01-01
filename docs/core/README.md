@@ -48,6 +48,7 @@ In [src/core/](../../src/core/):
 | `migrations/20261228150000_forum_permission_holders` | Who handles a report or grievance at a place, so that the forum can tell them. The third call of the forum |
 | `migrations/20261230180000_forum_staff_permission_holders` | The forum can ask who holds any of the seven staff permissions, for the warnings on staff notes |
 | `migrations/20261230190000_job_queue` | The worker takes queued Jobs, says that it is still at them, and ends them. A Job that failed for a passing reason, or whose worker went silent, is tried at most three times |
+| `migrations/20261231180000_publish_revision` | The worker reads what a build of a course works on, and publishes the result as a new revision. A Job that fails for good leaves the audit event `job.fail` and a Notice |
 | `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
 | `schema.sql` | Dump of the whole database |
 
@@ -60,8 +61,8 @@ a checksum of each file it applies, and stops if the file has changed.
   The `rbac` repository and the infrastructure code use both names, and the `api`
   repository uses `commons_app`. `commons_worker` is for the background jobs.
   It can call the permission functions, `move_due_runs()`, `end_lapsed_enrolments()`,
-  `cleanup_expired()`, `refresh_is_minor()` and the functions of the Job queue, and has
-  no rights on tables yet.
+  `cleanup_expired()`, `refresh_is_minor()`, the functions of the Job queue and the two
+  for building a course, and has no rights on tables yet.
 - Only `app_user`, `course` and `run` have `meta`. Adding it is pending in the `commons` handover.
 - Its checks need no pgvector.
 - The database needs UTF-8 and a locale other than `C`. In `C`, a display name in
@@ -86,6 +87,63 @@ a Job that another one has taken since. After the third try a Job is `failed`.
 `docs/api.md` in `commons` sends the Jobs through SQS as well. This does not need it: a
 worker asks the database, which has the truth about each Job. A queue in front can be
 added later without changing these functions _(assumed)_.
+
+When the status of a Job becomes `failed`, a trigger writes the audit event `job.fail` and
+a Notice of kind `incident`. The Notice goes to the starter of a build, who can upload
+again. For the other kinds, or if the starter may no longer do that, it goes to the admins of the
+Org, or to the platform admins if there is no Org or it has no active admin. If there are
+none either, only the audit event is left. What the starter reads is the `detail` of the
+problem, or else its `title`: write it for them. The audit event holds the problem, cut
+to its text if it is over 10,000 characters. It has no trace, which stays in the log of the
+worker. An audit event cannot be changed, so put no personal data into the problem.
+
+## Building a course
+
+For a Job of kind `revision.build`:
+
+1. `build_input(job, attempt)` returns the Run, its revisions so far, the upload, and
+   `s3_prefix`, the folder for the files.
+2. The worker checks the upload and writes the files. If the public may see any of them,
+   it also writes those to `public/` and `s3_prefix`, before the next step.
+3. `publish_revision(job, attempt, base, build)` adds the revision, makes it the current
+   one and writes the audit event. Then `finish_job()`, in the same transaction, so that
+   all of it is there, or nothing.
+   `base` is the number of revisions that step 1 returned. `build` is an object with
+   `item_ids`, `manifest` and `schedule`. The rest comes from the Job and its upload.
+
+It refuses with one of these messages:
+
+| Message | Meaning |
+|---------|---------|
+| `revision-moved` | There is a new revision since step 1. Begin again from there |
+| `item ids in use` | The build drops items that learners have used. `DETAIL` has their ids |
+| `newer-published` | An upload that was sent later is published already. Fail the Job for good. The Notice says it |
+| `already-published` | This Job has a revision, and `finish_job()` was not called |
+| `needs-read-committed` | The transaction has another isolation level, and could miss what a learner did just now |
+| `bad-build` | The build is not whole, or a date cannot be read. `DETAIL` says what. An error of the worker |
+| `no-upload` | The Job has no complete upload of this Run. So builds from a commit of the forge are refused for now |
+| `job-not-yours` | The Job was given up, or has ended |
+
+- The folder is `runs/<run>/<job>-<attempt>/`, not `runs/<run>/<rev_no>/` as in
+  `docs/data-model.md`. The number is only known at the end, and a worker that was given
+  up must not write over files that are published _(assumed)_.
+- Publishing always queues the Job `run.rebuild_public`, and so does a build that fails
+  for good. Who may see the Run can have changed during the build, or the Run was taken
+  down. So that Job must look at the Run as it is then, and remove everything else under
+  `public/runs/<run>/`: also the copies of older revisions and of tries that were given up.
+  It must leave the folder of a build that is still `processing`, which may be about to
+  publish.
+- Nobody removes the files of failed tries under `runs/<run>/` yet. They are not public.
+- The API checks the rights of the author when the build is asked for. If they end during
+  the build, it is still published, in the name of that author _(assumed)_.
+- If a Run is opened to the public during the build, its public address has no files until
+  that Job has run.
+- A Run in any status takes a new revision, as with the dates. commons has no rule _(assumed)_.
+- `docs/data-model.md` wants `source_repo` and `source_commit` in the revision of a ZIP as
+  well. They are missing, as nothing commits an upload to the forge yet.
+- An item can have the fields that `api` knows today, and no others. A new one needs a
+  migration first.
+- The form of the item ids is not checked, because it is a setting. The worker makes them.
 
 ## Set up and check
 
