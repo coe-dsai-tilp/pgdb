@@ -1357,14 +1357,20 @@ BEGIN
     SELECT q.id FROM job q
      WHERE q.status = 'processing' AND q.updated_at < now() - p_silent
        FOR UPDATE SKIP LOCKED
-  )
+  ), given_up AS (
   UPDATE job j
      SET status      = CASE WHEN j.attempts < 3 THEN 'queued' ELSE 'failed' END,
          started_at  = CASE WHEN j.attempts < 3 THEN NULL ELSE j.started_at END,
          finished_at = CASE WHEN j.attempts < 3 THEN NULL ELSE now() END,
          problem     = CASE WHEN j.attempts < 3 THEN NULL ELSE p_problem END
-    FROM lost WHERE j.id = lost.id;
-  GET DIAGNOSTICS n = ROW_COUNT;
+    FROM lost WHERE j.id = lost.id
+  RETURNING j.kind, j.status, j.created_by, j.run_id
+  ), cleared AS (
+    INSERT INTO job (kind, created_by, run_id, params)
+    SELECT 'run.rebuild_public', g.created_by, g.run_id, '{"cause": "build lost"}'
+      FROM given_up g WHERE g.kind = 'revision.build' AND g.status = 'queued' AND g.run_id IS NOT NULL
+  )
+  SELECT count(*) INTO n FROM given_up;
   RETURN n;
 END $$;
 
