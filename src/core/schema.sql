@@ -532,10 +532,10 @@ BEGIN
     RAISE EXCEPTION 'problem-not-an-object' USING ERRCODE = '22023';
   END IF;
   UPDATE job j
-     SET status      = CASE WHEN p_again AND j.attempts < 3 THEN 'queued' ELSE 'failed' END,
-         started_at  = CASE WHEN p_again AND j.attempts < 3 THEN NULL ELSE j.started_at END,
-         finished_at = CASE WHEN p_again AND j.attempts < 3 THEN NULL ELSE now() END,
-         problem     = CASE WHEN p_again AND j.attempts < 3 THEN NULL ELSE p_problem END
+     SET status      = CASE WHEN p_again AND j.attempts < job_tries(j.kind) THEN 'queued' ELSE 'failed' END,
+         started_at  = CASE WHEN p_again AND j.attempts < job_tries(j.kind) THEN NULL ELSE j.started_at END,
+         finished_at = CASE WHEN p_again AND j.attempts < job_tries(j.kind) THEN NULL ELSE now() END,
+         problem     = CASE WHEN p_again AND j.attempts < job_tries(j.kind) THEN NULL ELSE p_problem END
    WHERE j.id = p_job AND j.attempts = p_attempt AND j.status = 'processing'
   RETURNING j.status INTO after;
   IF after IS NULL THEN
@@ -822,6 +822,18 @@ BEGIN
    WHERE a.name = 'org_admin' OR NOT EXISTS (SELECT 1 FROM admin o WHERE o.name = 'org_admin');
   RETURN NULL;
 END $_$;
+
+
+--
+-- Name: job_tries(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.job_tries(p_kind text) RETURNS integer
+    LANGUAGE sql IMMUTABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+  SELECT CASE p_kind WHEN 'run.rejection_note' THEN 50 ELSE 3 END
+$$;
 
 
 --
@@ -1281,6 +1293,47 @@ END $$;
 
 
 --
+-- Name: queue_rejection_note(uuid, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.queue_rejection_note(p_run uuid, p_reason text) RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+DECLARE
+  me uuid := caller_ready();
+  n  int;
+BEGIN
+  IF NOT run_scope_has(me, 'run.reject', p_run) THEN
+    RAISE EXCEPTION 'forbidden' USING ERRCODE = '42501';
+  END IF;
+  WITH author AS (
+    SELECT DISTINCT g.user_id
+      FROM run ru
+      JOIN role_grant g ON (g.scope_type = 'run' AND g.scope_id = ru.id)
+                        OR (g.scope_type = 'course' AND g.scope_id = ru.course_id)
+                        OR (g.scope_type = 'org' AND g.scope_id = ru.org_id)
+      JOIN role ro ON ro.id = g.role_id AND ro.name = 'author'
+      JOIN app_user u ON u.id = g.user_id AND u.status = 'active'
+     WHERE ru.id = p_run AND g.user_id <> me
+       AND g.valid_from <= now() AND (g.valid_to IS NULL OR g.valid_to > now())
+  ), part AS (
+    SELECT user_id, (row_number() OVER (ORDER BY user_id) - 1) / 50 AS no FROM author
+  )
+  INSERT INTO job (kind, created_by, run_id, params)
+  SELECT 'run.rejection_note', me, ru.id, jsonb_build_object(
+           'run_short', c.code || '-' || ru.code, 'run_name', ru.name, 'reason', p_reason,
+           'audience', jsonb_agg(p.user_id ORDER BY p.user_id))
+    FROM part p
+    JOIN run ru ON ru.id = p_run
+    JOIN course c ON c.id = ru.course_id
+   GROUP BY p.no, ru.id, c.id;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RETURN n;
+END $$;
+
+
+--
 -- Name: app_user; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1374,10 +1427,10 @@ BEGIN
        FOR UPDATE SKIP LOCKED
   )
   UPDATE job j
-     SET status      = CASE WHEN j.attempts < 3 THEN 'queued' ELSE 'failed' END,
-         started_at  = CASE WHEN j.attempts < 3 THEN NULL ELSE j.started_at END,
-         finished_at = CASE WHEN j.attempts < 3 THEN NULL ELSE now() END,
-         problem     = CASE WHEN j.attempts < 3 THEN NULL ELSE p_problem END
+     SET status      = CASE WHEN j.attempts < job_tries(j.kind) THEN 'queued' ELSE 'failed' END,
+         started_at  = CASE WHEN j.attempts < job_tries(j.kind) THEN NULL ELSE j.started_at END,
+         finished_at = CASE WHEN j.attempts < job_tries(j.kind) THEN NULL ELSE now() END,
+         problem     = CASE WHEN j.attempts < job_tries(j.kind) THEN NULL ELSE p_problem END
     FROM lost WHERE j.id = lost.id;
   GET DIAGNOSTICS n = ROW_COUNT;
   RETURN n;
@@ -2110,7 +2163,7 @@ CREATE TABLE public.job (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT job_attempts_check CHECK ((attempts >= 0)),
     CONSTRAINT job_finished_matches_status CHECK (((status = ANY (ARRAY['succeeded'::text, 'failed'::text])) = (finished_at IS NOT NULL))),
-    CONSTRAINT job_kind_check CHECK ((kind = ANY (ARRAY['revision.build'::text, 'qb.build'::text, 'run.purge'::text, 'run.rebuild_public'::text, 'repo.create'::text, 'repo.sync_access'::text, 'run.status_move'::text, 'certificate.issue'::text, 'user.erasure'::text, 'system.identity_lock'::text, 'notice.fanout'::text, 'guardian.notify'::text]))),
+    CONSTRAINT job_kind_check CHECK ((kind = ANY (ARRAY['revision.build'::text, 'qb.build'::text, 'run.purge'::text, 'run.rebuild_public'::text, 'repo.create'::text, 'repo.sync_access'::text, 'run.status_move'::text, 'certificate.issue'::text, 'user.erasure'::text, 'system.identity_lock'::text, 'notice.fanout'::text, 'guardian.notify'::text, 'run.rejection_note'::text]))),
     CONSTRAINT job_params_check CHECK ((jsonb_typeof(params) = 'object'::text)),
     CONSTRAINT job_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'processing'::text, 'succeeded'::text, 'failed'::text]))),
     CONSTRAINT job_warnings_check CHECK ((jsonb_typeof(warnings) = 'array'::text))
@@ -4690,4 +4743,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261230180000'),
     ('20261230190000'),
     ('20261231180000'),
-    ('20270102090000');
+    ('20270102090000'),
+    ('20270102150000');

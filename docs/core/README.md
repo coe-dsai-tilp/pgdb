@@ -49,6 +49,7 @@ In [src/core/](../../src/core/):
 | `migrations/20261230180000_forum_staff_permission_holders` | The forum can ask who holds any of the seven staff permissions, for the warnings on staff notes |
 | `migrations/20261230190000_job_queue` | The worker takes queued Jobs, says that it is still at them, and ends them. A Job that failed for a passing reason, or whose worker went silent, is tried at most three times |
 | `migrations/20261231180000_publish_revision` | The worker reads what a build of a course works on, and publishes the result as a new revision. A Job that fails for good leaves the audit event `job.fail` and a Notice |
+| `migrations/20270102150000_rejection_note_job` | The Job `run.rejection_note`: the forum tells the authors of a rejected Run why. It is tried up to 50 times |
 | `bootstrap/platform_admin.sql` | Makes the first platform admin, after the migrations. Safe to run again |
 | `schema.sql` | Dump of the whole database |
 
@@ -82,7 +83,8 @@ The API writes a `job` row, and a worker takes it with these functions:
 
 Call `take_job()` and `keep_job()` in a transaction of their own. `attempt` is the number
 that `take_job()` returned. A worker that was given up cannot end
-a Job that another one has taken since. After the third try a Job is `failed`.
+a Job that another one has taken since. After the third try a Job is `failed`. Only
+`run.rejection_note` has more tries, see below. `job_tries(kind)` has the numbers.
 
 `docs/api.md` in `commons` sends the Jobs through SQS as well. This does not need it: a
 worker asks the database, which has the truth about each Job. A queue in front can be
@@ -96,6 +98,26 @@ none either, only the audit event is left. What the starter reads is the `detail
 problem, or else its `title`: write it for them. The audit event holds the problem, cut
 to its text if it is over 10,000 characters. It has no trace, which stays in the log of the
 worker. An audit event cannot be changed, so put no personal data into the problem.
+
+## The note about a rejected Run
+
+`queue_rejection_note(run, reason)` queues the Job `run.rejection_note`, in the transaction
+that rejects the Run. The worker sends it to the forum, which makes a `staff_note` from
+`created_by` to the `audience`.
+
+- `params` has `run_short`, `run_name`, `reason` and `audience`. They are fixed when the Run
+  is rejected, so a later rejection, or a new author, does not change them. The worker must
+  send the same bytes at every try, with the id of the Job as `Idempotency-Key`. Then the forum
+  makes one thread, also if its answer was lost.
+- The audience has the active authors, without the User who rejected. One Job has at most
+  50, as a note of the forum does, so 60 authors get two notes. With no author there is no Job.
+- The Job is tried up to 50 times, for about 20 hours: a minute after the first try, 2 after
+  the second, and so on. The forum forgets a key after 24 hours, and could then make the note
+  twice _(assumed: better none than two, as the Notice has the reason)_. When it fails for
+  good, the admins get the Notice above.
+- Before an operator queues a failed one again, they check that the forum does not have the note.
+- The reason can be about a person. It is in the Job, which goes 30 days after its end, and never
+  in the event `job.fail`.
 
 ## Building a course
 
