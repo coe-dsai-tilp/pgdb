@@ -132,7 +132,11 @@ It refuses with one of these messages:
   down. So that Job must look at the Run as it is then, and remove everything else under
   `public/runs/<run>/`: also the copies of older revisions and of tries that were given up.
   It must leave the folder of a build that is still `processing`, which may be about to
-  publish.
+  publish. `public_copy_input(job, attempt)` returns both: the Run with its current
+  revision, and the folders of the builds that are in work. It answers for
+  `run.rebuild_public` and `run.purge`. List the public files before calling it, and call
+  it again after the last change, until it returns the same. Otherwise a build that began
+  in between loses its files, or a Run that was taken down keeps some.
 - Nobody removes the files of failed tries under `runs/<run>/` yet. They are not public.
 - The API checks the rights of the author when the build is asked for. If they end during
   the build, it is still published, in the name of that author _(assumed)_.
