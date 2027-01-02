@@ -128,12 +128,17 @@ It refuses with one of these messages:
   `docs/data-model.md`. The number is only known at the end, and a worker that was given
   up must not write over files that are published _(assumed)_.
 - Publishing always queues the Job `run.rebuild_public`, and so does a build that fails
-  for good. Who may see the Run can have changed during the build, or the Run was taken
+  for good, or goes back to the queue. Who may see the Run can have changed during the build, or the Run was taken
   down. So that Job must look at the Run as it is then, and remove everything else under
   `public/runs/<run>/`: also the copies of older revisions and of tries that were given up.
   It must leave the folder of a build that is still `processing`, which may be about to
-  publish.
-- Nobody removes the files of failed tries under `runs/<run>/` yet. They are not public.
+  publish. `public_copy_input(job, attempt)` returns both: the Run with its current
+  revision, and the folders of the builds that are in work. It answers for
+  `run.rebuild_public` and `run.purge`. List the public files before calling it, and call
+  it again after the last change, until it returns the same. Otherwise a build that began
+  in between loses its files, or a Run that was taken down keeps some.
+- The database keeps no list of the files of failed tries under `runs/<run>/`, so the worker has
+  to remove them. They are not public.
 - The API checks the rights of the author when the build is asked for. If they end during
   the build, it is still published, in the name of that author _(assumed)_.
 - If a Run is opened to the public during the build, its public address has no files until

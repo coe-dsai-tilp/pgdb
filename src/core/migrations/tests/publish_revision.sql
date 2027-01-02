@@ -199,7 +199,8 @@ SELECT fail_job(id, 1, '{"title": "Bad", "detail": "The file has no manifest."}'
 SELECT fail_job(id, 1, '{"detail": "", "title": "Internal error"}') FROM name WHERE name = 'forge';
 SELECT fail_job(id, 1, jsonb_build_object('title', 'Long', 'detail', repeat('x', 20000))) FROM name WHERE name = 'wrong';
 RESET ROLE;
-SELECT pg_temp.is_same('copies after failures', pg_temp.state(), '3 3 3 6');
+-- One for each, also for the one that is tried again: it may have left public files.
+SELECT pg_temp.is_same('copies after failures', pg_temp.state(), '3 3 3 7');
 SELECT pg_temp.is_same('a long problem', (SELECT length((detail -> 'problem')::text)::text FROM audit_event a JOIN name ON detail ->> 'job' = name.id::text WHERE name = 'wrong'), '513');
 SELECT pg_temp.is_same('told of ' || name, pg_temp.told(id), want) FROM name JOIN (VALUES ('fails', ''), ('drops', 'Author run t t'), ('forge', 'Author run t t')) v (name, want) USING (name);
 SELECT pg_temp.is_same('the Notice', (SELECT replace(text, name.id::text, 'ID') FROM notice JOIN name ON text LIKE '%' || name.id || '%' WHERE name.name = v.name), want) FROM (VALUES
