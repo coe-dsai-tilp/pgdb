@@ -78,7 +78,7 @@ SELECT pg_temp.is_same('an older one', pg_temp.published('f1'), 'newer');
 SELECT pg_temp.is_same('the one', pg_temp.published('f2'), 'this');
 SELECT pg_temp.is_same('a newer one', pg_temp.published('f3'), 'none');
 
--- A build whose worker is silent asks for a clean-up, also if it is tried again. Others do not.
+-- A build that is given back asks for a clean-up, whether it is tried again or not. Others do not.
 UPDATE job SET status = 'failed', finished_at = now(), problem = '{"title": "x"}' WHERE status IN ('queued', 'processing');
 DELETE FROM job WHERE kind = 'run.rebuild_public' AND status = 'queued';
 SET LOCAL session_replication_role = replica;
@@ -89,7 +89,11 @@ INSERT INTO job (id, kind, status, attempts, run_id, created_by, started_at, upd
 SET LOCAL session_replication_role = origin;
 SELECT pg_temp.is_same('lost', requeue_lost_jobs('{"title": "Lost"}')::text, '3');
 SELECT pg_temp.is_same('asked for', (SELECT string_agg(concat_ws(' ', right(run_id::text, 2), right(created_by::text, 2), params ->> 'cause'), ', ' ORDER BY params ->> 'cause')
-  FROM job WHERE kind = 'run.rebuild_public' AND status = 'queued'), 'c1 d1 build lost, c1 d1 revision failed');
+  FROM job WHERE kind = 'run.rebuild_public' AND status = 'queued'), 'c1 d1 build tried again, c1 d1 revision failed');
 SELECT pg_temp.is_same('again', requeue_lost_jobs('{"title": "Lost"}')::text, '0');
+UPDATE job SET status = 'processing', attempts = 2, started_at = now() WHERE id = '00000000-0000-0000-0000-0000000000a1';
+SELECT pg_temp.is_same('not saved', fail_job('00000000-0000-0000-0000-0000000000a1', 2, '{"title": "x"}', true), 'queued');
+SELECT pg_temp.is_same('asked for again', (SELECT count(*)::text FROM job WHERE kind = 'run.rebuild_public' AND status = 'queued'
+  AND params ->> 'cause' = 'build tried again'), '2');
 
 ROLLBACK;

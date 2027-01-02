@@ -128,7 +128,7 @@ It refuses with one of these messages:
   `docs/data-model.md`. The number is only known at the end, and a worker that was given
   up must not write over files that are published _(assumed)_.
 - Publishing always queues the Job `run.rebuild_public`, and so does a build that fails
-  for good, or whose worker went silent. Who may see the Run can have changed during the build, or the Run was taken
+  for good, or goes back to the queue. Who may see the Run can have changed during the build, or the Run was taken
   down. So that Job must look at the Run as it is then, and remove everything else under
   `public/runs/<run>/`: also the copies of older revisions and of tries that were given up.
   It must leave the folder of a build that is still `processing`, which may be about to

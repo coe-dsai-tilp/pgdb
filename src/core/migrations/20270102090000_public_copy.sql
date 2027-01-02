@@ -48,69 +48,30 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, public, pg_temp AS $$
    LIMIT 1
 $$;
 
--- As before, and it also clears up after a build that was lost. Its worker may have written
--- public files after the Run was closed or taken down, and after the Job for that had ended.
--- The next try can be far away. One that failed for good asks for this already.
-CREATE OR REPLACE FUNCTION requeue_lost_jobs(p_problem jsonb, p_silent interval DEFAULT '5 minutes') RETURNS int
+-- A build goes back to the queue when its worker was lost, or could not save or clear up.
+-- It may have written public files after the Run was closed or taken down, and after the Job
+-- for that had ended. The next try can be far away, so they are cleared now. job_failed()
+-- does the same for a build that failed for good.
+CREATE FUNCTION build_given_back() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-DECLARE
-  n int;
 BEGIN
-  IF jsonb_typeof(p_problem) IS DISTINCT FROM 'object' THEN
-    RAISE EXCEPTION 'problem-not-an-object' USING ERRCODE = '22023';
-  END IF;
-  IF p_silent IS NULL OR p_silent < interval '1 minute' THEN
-    RAISE EXCEPTION 'silence-too-short' USING ERRCODE = '22023';
-  END IF;
-  WITH lost AS (
-    SELECT q.id FROM job q
-     WHERE q.status = 'processing' AND q.updated_at < now() - p_silent
-       FOR UPDATE SKIP LOCKED
-  ), given_up AS (
-  UPDATE job j
-     SET status      = CASE WHEN j.attempts < 3 THEN 'queued' ELSE 'failed' END,
-         started_at  = CASE WHEN j.attempts < 3 THEN NULL ELSE j.started_at END,
-         finished_at = CASE WHEN j.attempts < 3 THEN NULL ELSE now() END,
-         problem     = CASE WHEN j.attempts < 3 THEN NULL ELSE p_problem END
-    FROM lost WHERE j.id = lost.id
-  RETURNING j.kind, j.status, j.created_by, j.run_id
-  ), cleared AS (
-    INSERT INTO job (kind, created_by, run_id, params)
-    SELECT 'run.rebuild_public', g.created_by, g.run_id, '{"cause": "build lost"}'
-      FROM given_up g WHERE g.kind = 'revision.build' AND g.status = 'queued' AND g.run_id IS NOT NULL
-  )
-  SELECT count(*) INTO n FROM given_up;
-  RETURN n;
+  INSERT INTO job (kind, created_by, run_id, params)
+  VALUES ('run.rebuild_public', NEW.created_by, NEW.run_id, '{"cause": "build tried again"}');
+  RETURN NULL;
 END $$;
+
+REVOKE ALL ON FUNCTION build_given_back() FROM PUBLIC;
+
+CREATE TRIGGER build_given_back AFTER UPDATE OF status ON job
+  FOR EACH ROW WHEN (NEW.kind = 'revision.build' AND NEW.run_id IS NOT NULL
+                     AND OLD.status = 'processing' AND NEW.status = 'queued')
+  EXECUTE FUNCTION build_given_back();
 
 -- migrate:down
 SET LOCAL lock_timeout = '5s';
 
-CREATE OR REPLACE FUNCTION requeue_lost_jobs(p_problem jsonb, p_silent interval DEFAULT '5 minutes') RETURNS int
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
-DECLARE
-  n int;
-BEGIN
-  IF jsonb_typeof(p_problem) IS DISTINCT FROM 'object' THEN
-    RAISE EXCEPTION 'problem-not-an-object' USING ERRCODE = '22023';
-  END IF;
-  IF p_silent IS NULL OR p_silent < interval '1 minute' THEN
-    RAISE EXCEPTION 'silence-too-short' USING ERRCODE = '22023';
-  END IF;
-  WITH lost AS (
-    SELECT q.id FROM job q
-     WHERE q.status = 'processing' AND q.updated_at < now() - p_silent
-       FOR UPDATE SKIP LOCKED
-  )
-  UPDATE job j
-     SET status      = CASE WHEN j.attempts < 3 THEN 'queued' ELSE 'failed' END,
-         started_at  = CASE WHEN j.attempts < 3 THEN NULL ELSE j.started_at END,
-         finished_at = CASE WHEN j.attempts < 3 THEN NULL ELSE now() END,
-         problem     = CASE WHEN j.attempts < 3 THEN NULL ELSE p_problem END
-    FROM lost WHERE j.id = lost.id;
-  GET DIAGNOSTICS n = ROW_COUNT;
-  RETURN n;
-END $$;
+DROP TRIGGER build_given_back ON job;
+DROP FUNCTION build_given_back();
 
 CREATE OR REPLACE FUNCTION build_published(p_run uuid, p_job uuid) RETURNS text
 LANGUAGE sql STABLE SET search_path = pg_catalog, public, pg_temp AS $$

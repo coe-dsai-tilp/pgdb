@@ -239,6 +239,21 @@ END $_$;
 
 
 --
+-- Name: build_given_back(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.build_given_back() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+BEGIN
+  INSERT INTO job (kind, created_by, run_id, params)
+  VALUES ('run.rebuild_public', NEW.created_by, NEW.run_id, '{"cause": "build tried again"}');
+  RETURN NULL;
+END $$;
+
+
+--
 -- Name: build_input(uuid, integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1357,20 +1372,14 @@ BEGIN
     SELECT q.id FROM job q
      WHERE q.status = 'processing' AND q.updated_at < now() - p_silent
        FOR UPDATE SKIP LOCKED
-  ), given_up AS (
+  )
   UPDATE job j
      SET status      = CASE WHEN j.attempts < 3 THEN 'queued' ELSE 'failed' END,
          started_at  = CASE WHEN j.attempts < 3 THEN NULL ELSE j.started_at END,
          finished_at = CASE WHEN j.attempts < 3 THEN NULL ELSE now() END,
          problem     = CASE WHEN j.attempts < 3 THEN NULL ELSE p_problem END
-    FROM lost WHERE j.id = lost.id
-  RETURNING j.kind, j.status, j.created_by, j.run_id
-  ), cleared AS (
-    INSERT INTO job (kind, created_by, run_id, params)
-    SELECT 'run.rebuild_public', g.created_by, g.run_id, '{"cause": "build lost"}'
-      FROM given_up g WHERE g.kind = 'revision.build' AND g.status = 'queued' AND g.run_id IS NOT NULL
-  )
-  SELECT count(*) INTO n FROM given_up;
+    FROM lost WHERE j.id = lost.id;
+  GET DIAGNOSTICS n = ROW_COUNT;
   RETURN n;
 END $$;
 
@@ -4194,6 +4203,13 @@ CREATE TRIGGER audit_event_append_only BEFORE DELETE OR UPDATE ON public.audit_e
 --
 
 CREATE TRIGGER audit_event_no_truncate BEFORE TRUNCATE ON public.audit_event FOR EACH STATEMENT EXECUTE FUNCTION public.forbid_change();
+
+
+--
+-- Name: job build_given_back; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER build_given_back AFTER UPDATE OF status ON public.job FOR EACH ROW WHEN (((new.kind = 'revision.build'::text) AND (new.run_id IS NOT NULL) AND (old.status = 'processing'::text) AND (new.status = 'queued'::text))) EXECUTE FUNCTION public.build_given_back();
 
 
 --
